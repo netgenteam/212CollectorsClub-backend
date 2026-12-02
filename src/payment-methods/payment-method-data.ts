@@ -8,8 +8,9 @@ import { MEMO_RE, type ManualPaymentMethodKey } from './payment-catalog.js';
 export type PaymentDataResult =
   { ok: true; data: Record<string, string> } | { ok: false; fields: string[] };
 
+/** Only what the QR upload generates: `<uuid>.<ext>` (so never `.`/`..`; QA observation of 23.1). */
 export const QR_URL_RE =
-  /^\/uploads\/public\/payment-methods\/[A-Za-z0-9_\-.]+$/;
+  /^\/uploads\/public\/payment-methods\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:webp|png|jpg|avif)$/;
 
 type FieldRule = (v: string) => string | null; // normalized value or null when invalid
 const maxLen =

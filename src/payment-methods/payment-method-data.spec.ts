@@ -104,7 +104,8 @@ describe('Binance Pay data', () => {
     ]);
     expect(
       bad('BINANCE_PAY', {
-        qrImageUrl: '/uploads/public/payment-methods/a_b-1.png',
+        qrImageUrl:
+          '/uploads/public/payment-methods/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.png',
       }),
     ).toEqual([]);
     for (const u of [
@@ -112,6 +113,11 @@ describe('Binance Pay data', () => {
       '/uploads/public/other/a.png',
       '/uploads/public/payment-methods/../a.png/x',
       '//evil.test/uploads/public/payment-methods/a.png',
+      '/uploads/public/payment-methods/.',
+      '/uploads/public/payment-methods/..',
+      '/uploads/public/payment-methods/a_b-1.png',
+      '/uploads/public/payment-methods/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.exe',
+      '/uploads/public/payment-methods/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.png?x=1',
     ])
       expect(bad('BINANCE_PAY', { qrImageUrl: u })).toEqual(['qrImageUrl']);
   });

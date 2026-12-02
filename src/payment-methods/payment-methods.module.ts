@@ -1,11 +1,25 @@
 import { Module } from '@nestjs/common';
+import { PassportModule } from '@nestjs/passport';
 import { AuditModule } from '../audit/audit.module.js';
 import { PaymentMethodsService } from './payment-methods.service.js';
+import { PaymentMethodsCache } from './payment-methods-cache.js';
+import { PaymentMethodsAdminController } from './payment-methods-admin.controller.js';
+import { PaymentMethodQrController } from './payment-method-qr.controller.js';
+import { PaymentMethodQrService } from './payment-method-qr.service.js';
 
-/** Story 23.1 (AD-112/114). No HTTP routes yet (23.2 admin, 23.3 public). */
+/** Stories 23.1 (service), 23.2 (admin API + QR upload); 23.3 adds the public endpoint. */
 @Module({
-  imports: [AuditModule],
-  providers: [PaymentMethodsService],
-  exports: [PaymentMethodsService],
+  // PassportModule.register: AdminAuthGuard needs a module-scoped AuthModuleOptions.
+  imports: [
+    AuditModule,
+    PassportModule.register({ defaultStrategy: 'admin-jwt' }),
+  ],
+  controllers: [PaymentMethodsAdminController, PaymentMethodQrController],
+  providers: [
+    PaymentMethodsService,
+    PaymentMethodsCache,
+    PaymentMethodQrService,
+  ],
+  exports: [PaymentMethodsService, PaymentMethodsCache],
 })
 export class PaymentMethodsModule {}

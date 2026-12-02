@@ -147,9 +147,15 @@ export const AUDIT_ACTIONS = {
   SIMULATOR_CARD_DELETED: { emittedBy: '22.5' },
   // Story 22.7: one event per CSV batch, payload {setId, imported}: no card names.
   SIMULATOR_CARDS_IMPORTED: { emittedBy: '22.7' },
+  // Manual payment methods (Story 23.2, R1/R2: where the shopper sends money). Payload =
+  // {method, fieldsChanged (field NAMES), walletsAdded/Removed/Changed (counters)}: never a value
+  // (phone, cedula, Pay ID, address). No `publicFields`: no key of the payload trips the guard.
+  PAYMENT_METHOD_CONFIG_UPDATED: { emittedBy: '23.2' },
+  PAYMENT_METHOD_ENABLED: { emittedBy: '23.2' },
+  PAYMENT_METHOD_DISABLED: { emittedBy: '23.2' },
 } as const satisfies Record<
   string,
-  { emittedBy: `${20 | 21 | 22}.${number}`; publicFields?: PublicFields }
+  { emittedBy: `${20 | 21 | 22 | 23}.${number}`; publicFields?: PublicFields }
 >;
 
 export type AuditAction = keyof typeof AUDIT_ACTIONS;

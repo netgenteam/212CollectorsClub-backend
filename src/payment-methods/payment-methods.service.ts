@@ -8,6 +8,9 @@ import {
 } from '../common/lock-timeout.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import type { AuditCollector } from '../audit/audit.service.js';
+import { adminActor, payload } from '../audit/audit-events.js';
+import { PaymentMethodsCache } from './payment-methods-cache.js';
 import {
   isSupportedPair,
   MANUAL_PAYMENT_METHODS,
@@ -140,6 +143,7 @@ export class PaymentMethodsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly cache: PaymentMethodsCache,
   ) {}
 
   /** The three methods in fixed order. */
@@ -174,7 +178,7 @@ export class PaymentMethodsService {
   /**
    * Full replacement of one method (AD-114): row lock under a 5 s budget, optimistic `baseVersion`,
    * FR-163 completeness rule, atomic wallet replacement. No change => no write, no version bump.
-   * The audit event is emitted by story 23.2 inside this same transaction.
+   * Audit events (23.2, values never included) are emitted inside this same transaction.
    */
   async save(
     method: ManualPaymentMethodKey,
@@ -182,8 +186,8 @@ export class PaymentMethodsService {
     adminId: string | null,
   ): Promise<SavePaymentMethodResult> {
     try {
-      return await this.audit.transaction(
-        async (tx) => {
+      const result = await this.audit.transaction(
+        async (tx, auditLog) => {
           const budget = new LockBudget(tx, PAYMENT_METHOD_LOCK_BUDGET_MS);
           await budget.arm();
           const rows = await tx.$queryRaw<ConfigRow[]>`
@@ -199,13 +203,16 @@ export class PaymentMethodsService {
               'The payment method was modified by someone else; reload and retry.',
               { currentVersion: cur.version },
             );
-          return this.apply(tx, method, cur, input, adminId);
+          return this.apply(tx, auditLog, method, cur, input, adminId);
         },
         {
           ...lockedTxOptions(PAYMENT_METHOD_LOCK_BUDGET_MS),
           onTimeout: 'rethrow',
         },
       );
+      // Post-commit invalidation of the public cache (story 23.3 reads it); only on effective writes.
+      if (result.changed) this.cache.clear();
+      return result;
     } catch (e) {
       if (isLockWaitExpired(e))
         throw err(
@@ -233,6 +240,7 @@ export class PaymentMethodsService {
 
   private async apply(
     tx: Tx,
+    auditLog: AuditCollector,
     method: ManualPaymentMethodKey,
     cur: ConfigRow,
     input: SavePaymentMethodInput,
@@ -354,6 +362,37 @@ export class PaymentMethodsService {
             orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
           })
         : [];
+    const actor = adminActor(adminId ? { id: adminId } : null);
+    const base = {
+      method,
+      fieldsChanged,
+      walletsAdded: toAdd.length,
+      walletsRemoved: toRemove.length,
+      walletsChanged: toUpdate.length,
+    };
+    if (enabledChanged)
+      auditLog.add({
+        ...actor,
+        action: input.enabled
+          ? 'PAYMENT_METHOD_ENABLED'
+          : 'PAYMENT_METHOD_DISABLED',
+        entityType: 'PaymentMethod',
+        entityId: method,
+        after: payload(base),
+      });
+    if (
+      fieldsChanged.length > 0 ||
+      toAdd.length > 0 ||
+      toRemove.length > 0 ||
+      toUpdate.length > 0
+    )
+      auditLog.add({
+        ...actor,
+        action: 'PAYMENT_METHOD_CONFIG_UPDATED',
+        entityType: 'PaymentMethod',
+        entityId: method,
+        after: payload(base),
+      });
     return result(toRecord(updated, fresh), true);
   }
 

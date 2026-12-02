@@ -131,10 +131,13 @@ describe('AUDIT_ACTIONS (FR-139)', () => {
       'SIMULATOR_CARD_UPDATED',
       'SIMULATOR_CARD_DELETED',
       'SIMULATOR_CARDS_IMPORTED',
+      'PAYMENT_METHOD_CONFIG_UPDATED',
+      'PAYMENT_METHOD_ENABLED',
+      'PAYMENT_METHOD_DISABLED',
     ];
     expect(Object.keys(AUDIT_ACTIONS).sort()).toEqual([...expected].sort());
     for (const [name, v] of Object.entries(AUDIT_ACTIONS)) {
-      expect(v.emittedBy).toMatch(/^2[0-2]\.\d+$/);
+      expect(v.emittedBy).toMatch(/^2[0-3]\.\d+$/);
       expect(name).toMatch(/^[A-Z0-9_]+$/);
       expect(name.length).toBeLessThanOrEqual(64);
     }

@@ -279,6 +279,40 @@ const SAMPLES: Record<AuditAction, AuditPayload[]> = {
   SIMULATOR_SET_DELETED: [
     { name: 'Base Set 151', isActive: false, cardCount: 12 },
   ],
+  PAYMENT_METHOD_CONFIG_UPDATED: [
+    {
+      method: 'BINANCE_ONCHAIN',
+      fieldsChanged: ['instructions'],
+      walletsAdded: 1,
+      walletsRemoved: 0,
+      walletsChanged: 2,
+    },
+    {
+      method: 'PAGO_MOVIL',
+      fieldsChanged: ['phone', 'holderIdDoc', 'bankName'],
+      walletsAdded: 0,
+      walletsRemoved: 0,
+      walletsChanged: 0,
+    },
+  ],
+  PAYMENT_METHOD_ENABLED: [
+    {
+      method: 'BINANCE_PAY',
+      fieldsChanged: [],
+      walletsAdded: 0,
+      walletsRemoved: 0,
+      walletsChanged: 0,
+    },
+  ],
+  PAYMENT_METHOD_DISABLED: [
+    {
+      method: 'PAGO_MOVIL',
+      fieldsChanged: [],
+      walletsAdded: 0,
+      walletsRemoved: 0,
+      walletsChanged: 0,
+    },
+  ],
   SIMULATOR_CARD_CREATED: [
     {
       setId: '3f2b8c1e-5d4a-4e7b-9c60-1a2b3c4d5e6f',
