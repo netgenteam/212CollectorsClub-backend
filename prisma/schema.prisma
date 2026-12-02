@@ -547,6 +547,16 @@ model FxSettingAudit {
 enum PaymentRail {
   PAGO_MOVIL
   STRIPE
+  /// Story 23.1 (AD-112): manual Binance rails (unused until 23.3).
+  BINANCE_PAY
+  BINANCE_ONCHAIN
+}
+
+/// Story 23.1 (AD-112): key of the manual payment method configuration (STRIPE is not manual).
+enum ManualPaymentMethod {
+  PAGO_MOVIL
+  BINANCE_PAY
+  BINANCE_ONCHAIN
 }
 
 /// AD-8 `[ASSUMPTION — pending Nabil confirmation, PRD OQ6]`. Both
@@ -604,6 +614,8 @@ model Order {
   status OrderStatus
 
   paymentRail     PaymentRail
+  /// Story 23.1 (AD-112): immutable v:1 snapshot of the manual method config at checkout (NULL: Stripe / older orders).
+  paymentSnapshot Json?
   fulfillmentType FulfillmentType
   recipientName   String
   recipientPhone  String
@@ -967,8 +979,14 @@ model ProofOfPayment {
   mimeType  String
   sizeBytes Int
 
+  /// Story 23.1 (AD-112): payment reference reported by the buyer and its normalized key
+  /// (`<method>[:<network>]:<value>`). NULL on older proofs.
+  reference    String? @db.VarChar(100)
+  referenceKey String? @db.VarChar(110)
+
   createdAt DateTime @default(now())
 
+  @@index([referenceKey])
   @@map("Proof_Of_Payments")
 }
 
@@ -1725,4 +1743,37 @@ model SimulatorCard {
   @@unique([setId, numberKey])
   @@index([setId, rarityTier])
   @@map("Simulator_Cards")
+}
+
+// ---------------------------------------------------------------------------
+// Story 23.1 (Epic 23, AD-112): configurable manual payment methods.
+// ---------------------------------------------------------------------------
+
+/// One row per manual method (seeded by the migration, so `SELECT ... FOR UPDATE` always has a
+/// row). `data` is validated by the service (not by the schema). `version` bumps on each effective write.
+model PaymentMethodConfig {
+  method           ManualPaymentMethod @id
+  enabled          Boolean             @default(false)
+  data             Json                @default("{}")
+  version          Int                 @default(1)
+  updatedAt        DateTime            @updatedAt @db.Timestamptz(3)
+  updatedByAdminId String?             @db.Uuid
+
+  @@map("Payment_Method_Configs")
+}
+
+/// Wallets of BINANCE_ONCHAIN, one per (asset, network).
+model PaymentMethodWallet {
+  id        String   @id @default(uuid()) @db.Uuid
+  asset     String   @db.VarChar(10)
+  network   String   @db.VarChar(12)
+  address   String   @db.VarChar(128)
+  memo      String?  @db.VarChar(64)
+  active    Boolean  @default(true)
+  position  Int
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  @@unique([asset, network])
+  @@map("Payment_Method_Wallets")
 }
