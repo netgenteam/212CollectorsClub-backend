@@ -9,6 +9,12 @@ export const PAYMENT_METHODS_CACHE_TTL_MS = 30_000;
 @Injectable()
 export class PaymentMethodsCache {
   private entry: { value: unknown; at: number } | undefined;
+  private gen = 0;
+
+  /** Bumped by `clear()`: a read that started before a commit must not re-populate stale data. */
+  get generation(): number {
+    return this.gen;
+  }
 
   get<T>(now = Date.now()): T | undefined {
     if (!this.entry) return undefined;
@@ -19,11 +25,13 @@ export class PaymentMethodsCache {
     return this.entry.value as T;
   }
 
-  set(value: unknown, now = Date.now()): void {
+  set(value: unknown, now = Date.now(), generation = this.gen): void {
+    if (generation !== this.gen) return;
     this.entry = { value, at: now };
   }
 
   clear(): void {
+    this.gen++;
     this.entry = undefined;
   }
 }

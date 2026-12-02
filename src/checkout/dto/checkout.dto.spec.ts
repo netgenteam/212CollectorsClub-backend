@@ -25,4 +25,21 @@ describe('CheckoutDto (Story 17.4)', () => {
       await errs({ paymentRail: 'pago_movil', shippingAgencyId: 'x' }),
     ).toEqual([]);
   });
+  it.each(['binance_pay', 'binance_onchain'])(
+    'accepts the Story 23.3 rail %s',
+    async (paymentRail) => {
+      expect(await errs({ paymentRail, shippingAgencyId: 'x' })).toEqual([]);
+    },
+  );
+  it('rejects an unknown rail and an over-long asset/network', async () => {
+    expect(await errs({ paymentRail: 'bogus_rail' })).toContain('paymentRail');
+    expect(
+      await errs({
+        paymentRail: 'binance_onchain',
+        shippingAgencyId: 'x',
+        paymentAsset: 'X'.repeat(11),
+        paymentNetwork: 'Y'.repeat(13),
+      }),
+    ).toEqual(expect.arrayContaining(['paymentAsset', 'paymentNetwork']));
+  });
 });

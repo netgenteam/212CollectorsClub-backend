@@ -31,6 +31,9 @@ export enum CheckoutPaymentRail {
   PAGO_MOVIL = 'pago_movil',
   /** Story 14.4 (AD-46): Stripe Checkout Session. */
   STRIPE = 'stripe',
+  /** Story 23.3 (AD-115): manual Binance rails. */
+  BINANCE_PAY = 'binance_pay',
+  BINANCE_ONCHAIN = 'binance_onchain',
 }
 
 /**
@@ -116,10 +119,30 @@ export class CheckoutDto {
     enum: CheckoutPaymentRail,
     example: CheckoutPaymentRail.PAGO_MOVIL,
     description:
-      'Payment rail for this checkout. "pago_movil" (Story 4.1) creates a stock hold and enters pending_verification. "stripe" (Story 14.4/14.5b) reserves stock, enters payment_processing, and the response includes stripe.url (Stripe-hosted payment page) to redirect the buyer to; the amount is always computed server-side.',
+      'Payment rail for this checkout. "binance_pay" / "binance_onchain" (Story 23.3) are manual rails like pago_movil (pending_verification, 24 h hold) but without FX/VES total; "binance_onchain" also needs paymentAsset+paymentNetwork. "pago_movil" (Story 4.1) creates a stock hold and enters pending_verification. "stripe" (Story 14.4/14.5b) reserves stock, enters payment_processing, and the response includes stripe.url (Stripe-hosted payment page) to redirect the buyer to; the amount is always computed server-side.',
   })
   @IsEnum(CheckoutPaymentRail)
   paymentRail: CheckoutPaymentRail;
+
+  @ApiPropertyOptional({
+    example: 'USDT',
+    description:
+      'Story 23.3: asset of the chosen wallet. REQUIRED with paymentRail=binance_onchain (400 PAYMENT_WALLET_REQUIRED), forbidden with any other rail (400 PAYMENT_WALLET_NOT_ALLOWED). Must be one of the pairs from GET /checkout/payment-methods (else 422 PAYMENT_WALLET_UNAVAILABLE).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  paymentAsset?: string;
+
+  @ApiPropertyOptional({
+    example: 'TRC20',
+    description:
+      'Story 23.3: network of the chosen wallet; same rules as paymentAsset.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(12)
+  paymentNetwork?: string;
 
   @ApiPropertyOptional({
     enum: CheckoutFulfillmentType,

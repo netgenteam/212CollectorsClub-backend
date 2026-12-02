@@ -137,6 +137,16 @@ describe('CheckoutService (story 20.4: buyer ID, expected account, account lock)
       } as never,
       crypto,
       fakeAudit({ $transaction: transaction }),
+      {
+        resolveForCheckout: () =>
+          Promise.resolve({
+            v: 1,
+            method: 'pago_movil',
+            configVersion: 1,
+            capturedAt: '2026-01-01T00:00:00.000Z',
+            data: {},
+          }),
+      } as never,
     );
   });
 

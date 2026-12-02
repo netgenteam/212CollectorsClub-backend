@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { LegalModule } from '../legal/legal.module.js';
 import { FxModule } from '../fx/fx.module.js';
 import { CartModule } from '../cart/cart.module.js';
+import { PaymentMethodsModule } from '../payment-methods/payment-methods.module.js';
 import { PaymentsStripeModule } from '../payments-stripe/payments-stripe.module.js';
 import { ShippingModule } from '../shipping/shipping.module.js';
 import { CheckoutController } from './checkout.controller.js';
@@ -17,6 +18,7 @@ import { CheckoutService } from './checkout.service.js';
     CartModule,
     FxModule,
     PaymentsStripeModule,
+    PaymentMethodsModule,
     ShippingModule,
     LegalModule,
   ],

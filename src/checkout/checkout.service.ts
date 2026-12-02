@@ -41,7 +41,6 @@ import { CheckoutDto, CheckoutPaymentRail } from './dto/checkout.dto.js';
 import {
   CheckoutOrderLineResponseDto,
   CheckoutResponseDto,
-  PagoMovilInstructionsDto,
   StripeCheckoutSessionDto,
 } from './dto/checkout-response.dto.js';
 import { ShippingValidationService } from '../shipping/shipping-validation.service.js';
@@ -73,14 +72,63 @@ import { IdDocCryptoService } from '../crypto/id-doc-crypto.service.js';
 import { FxRateService } from '../fx/fx-rate.service.js';
 import { ConsentService } from '../legal/consent.service.js';
 import { ConsentContext } from '../generated/prisma/enums.js';
-import { PAGO_MOVIL_PLACEHOLDER_ACCOUNT } from './pago-movil-instructions.constant.js';
+import { PaymentMethodsService } from '../payment-methods/payment-methods.service.js';
+import {
+  buildPaymentInstructions,
+  type PaymentSnapshot,
+  type SnapshotMethod,
+} from '../payment-methods/payment-instructions.js';
 
-/** Story 4.1 (AD-6): 24h soft-reservation window for a Pago Móvil StockHold. */
+/** Story 4.1 (AD-6) + 23.3 (A127): 24h soft-reservation window for a StockHold of ANY manual rail
+ * (Pago Móvil, Binance Pay, Binance on-chain). */
 const STOCK_HOLD_TTL_MS = 24 * 60 * 60 * 1000;
 /** Story 14.5b (AD-50): Stripe hold = 60 min timeout cron + 5 min margin.
  * Informative/defensive only: the stock-hold-expiry cron never sees
  * PAYMENT_PROCESSING Orders. */
 const STRIPE_STOCK_HOLD_TTL_MS = 65 * 60 * 1000;
+
+/** Wire rail -> Prisma rail (the wire values are lowercase). */
+const PRISMA_RAIL: Record<CheckoutPaymentRail, PaymentRail> = {
+  [CheckoutPaymentRail.PAGO_MOVIL]: PaymentRail.PAGO_MOVIL,
+  [CheckoutPaymentRail.STRIPE]: PaymentRail.STRIPE,
+  [CheckoutPaymentRail.BINANCE_PAY]: PaymentRail.BINANCE_PAY,
+  [CheckoutPaymentRail.BINANCE_ONCHAIN]: PaymentRail.BINANCE_ONCHAIN,
+};
+
+/**
+ * Story 23.3 (AD-115): `paymentAsset`/`paymentNetwork` are mandatory with `binance_onchain` and
+ * forbidden with any other rail. DB-free, runs before anything is created. Returns the normalized pair.
+ */
+export function assertPaymentWalletSelection(dto: {
+  paymentRail: CheckoutPaymentRail;
+  paymentAsset?: string;
+  paymentNetwork?: string;
+}): { asset?: string; network?: string } {
+  const asset = dto.paymentAsset?.trim().toUpperCase();
+  const network = dto.paymentNetwork?.trim().toUpperCase();
+  if (dto.paymentRail === CheckoutPaymentRail.BINANCE_ONCHAIN) {
+    if (!asset || !network)
+      throw new ApiException(
+        HttpStatus.BAD_REQUEST,
+        'PAYMENT_WALLET_REQUIRED',
+        'paymentAsset and paymentNetwork are required with paymentRail=binance_onchain.',
+        {
+          missing: [
+            ...(asset ? [] : ['paymentAsset']),
+            ...(network ? [] : ['paymentNetwork']),
+          ],
+        },
+      );
+    return { asset, network };
+  }
+  if (dto.paymentAsset !== undefined || dto.paymentNetwork !== undefined)
+    throw new ApiException(
+      HttpStatus.BAD_REQUEST,
+      'PAYMENT_WALLET_NOT_ALLOWED',
+      'paymentAsset and paymentNetwork are only allowed with paymentRail=binance_onchain.',
+    );
+  return {};
+}
 
 interface StockLineIssue {
   productId: string;
@@ -184,6 +232,8 @@ interface CheckoutTransactionResult {
   fxRateSource: FxRateSource | null;
   /** Story 4.3 (AD-3): null for a stripe checkout. */
   totalVes: Prisma.Decimal | null;
+  /** Story 23.3: frozen payment data (manual rails); null for stripe. */
+  paymentSnapshot: PaymentSnapshot | null;
   rawToken: string;
   /** Story 14.4: account email (logged-in checkouts only) to prefill Stripe. */
   customerEmail?: string;
@@ -213,6 +263,7 @@ export class CheckoutService implements OnModuleInit {
     private readonly consent: ConsentService,
     private readonly idDocCrypto: IdDocCryptoService,
     private readonly audit: AuditService,
+    private readonly paymentMethods: PaymentMethodsService,
   ) {}
 
   /**
@@ -249,18 +300,20 @@ export class CheckoutService implements OnModuleInit {
     // (race between GET /auth/me and this POST). 409, nothing created, no DB touched.
     assertExpectedCustomer(dto.expectedCustomerId, customer?.id ?? null);
 
-    // Story 20.11: the Stripe rail was switched off on purpose (STRIPE_ENABLED=false): a clear 503 before
-    // anything is created (no Order, no StockHold), never an order that waits for a payment that cannot come.
+    // Story 20.11 + 23.3 (A132): the Stripe rail was switched off on purpose (STRIPE_ENABLED=false):
+    // a clear 422 before anything is created (no Order, no StockHold).
     if (
       dto.paymentRail === CheckoutPaymentRail.STRIPE &&
       this.stripeClient.disabled === true
     ) {
       throw new ApiException(
-        HttpStatus.SERVICE_UNAVAILABLE,
-        'STRIPE_DISABLED',
-        'Card payments (Stripe) are not available right now. Pay with pago movil instead.',
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'PAYMENT_METHOD_UNAVAILABLE',
+        'Card payments (Stripe) are not available right now.',
+        { method: 'stripe' },
       );
     }
+    const walletSel = assertPaymentWalletSelection(dto);
 
     // Story 17.4 (AD-74): DB-free shipping gates, before touching cart/stock.
     assertCheckoutShippingPreconditions(dto, customer !== null);
@@ -312,6 +365,7 @@ export class CheckoutService implements OnModuleInit {
     // payment_processing; pago_movil snapshots FX and enters
     // pending_verification.
     const isStripe = dto.paymentRail === CheckoutPaymentRail.STRIPE;
+    const isPagoMovil = dto.paymentRail === CheckoutPaymentRail.PAGO_MOVIL;
 
     // Story 20.3 (AD-96/97): the cedula is normalized and encrypted HERE, before the
     // transaction opens (synchronous, no I/O, a few microseconds).
@@ -365,6 +419,17 @@ export class CheckoutService implements OnModuleInit {
             preparedBuyer,
             shippingData,
           );
+
+          // Story 23.3 (AD-115): FOR SHARE on the method's config row BEFORE any stock is locked, so a
+          // concurrent PUT either finishes first or waits; the snapshot is one coherent config.
+          const snapshotBase = isStripe
+            ? null
+            : await this.paymentMethods.resolveForCheckout(
+                tx,
+                dto.paymentRail as SnapshotMethod,
+                walletSel.asset,
+                walletSel.network,
+              );
 
           const cart = await tx.cart.findFirst({
             where: customer
@@ -448,7 +513,7 @@ export class CheckoutService implements OnModuleInit {
             source: FxRateSource;
           } | null = null;
           let totalVes: Prisma.Decimal | null = null;
-          if (!isStripe) {
+          if (isPagoMovil) {
             // Story 18.3 (AD-80): one SELECT in this tx => coherent
             // (rate, source); 503 FX_RATE_UNAVAILABLE; never any network.
             fxRate = await this.fxRates.getForCheckout(tx);
@@ -466,12 +531,20 @@ export class CheckoutService implements OnModuleInit {
             ? OrderStatus.PAYMENT_PROCESSING
             : OrderStatus.PENDING_VERIFICATION;
 
+          const paymentSnapshot: PaymentSnapshot | null = snapshotBase
+            ? { ...snapshotBase, amountUsd: totalUsd.toFixed(2) }
+            : null;
+
           const order = await tx.order.create({
             data: {
               status: initialStatus,
-              paymentRail: isStripe
-                ? PaymentRail.STRIPE
-                : PaymentRail.PAGO_MOVIL,
+              paymentRail: PRISMA_RAIL[dto.paymentRail],
+              ...(paymentSnapshot
+                ? {
+                    paymentSnapshot:
+                      paymentSnapshot as unknown as Prisma.InputJsonObject,
+                  }
+                : {}),
               fulfillmentType: FulfillmentType.DELIVERY,
               ...shippingData,
               ...buyerData,
@@ -599,6 +672,7 @@ export class CheckoutService implements OnModuleInit {
             fxRateVesPerUsd: fxRate?.vesPerUsd ?? null,
             fxRateSource: fxRate?.source ?? null,
             totalVes,
+            paymentSnapshot,
             rawToken,
             customerEmail: accountEmail,
           };
@@ -770,15 +844,12 @@ export class CheckoutService implements OnModuleInit {
       }),
     );
 
-    const hasInstructions = result.paymentRail === PaymentRail.PAGO_MOVIL;
-
-    const paymentInstructions: PagoMovilInstructionsDto | null =
-      !hasInstructions
-        ? null
-        : {
-            ...PAGO_MOVIL_PLACEHOLDER_ACCOUNT,
-            reference: result.orderId,
-          };
+    // Story 23.3 (AD-115): from the frozen snapshot, never from the live config. Null for stripe.
+    const paymentInstructions = buildPaymentInstructions({
+      id: result.orderId,
+      paymentSnapshot: result.paymentSnapshot,
+      totalVes: result.totalVes,
+    });
 
     const stripe: StripeCheckoutSessionDto | null = stripeSession
       ? { sessionId: stripeSession.sessionId, url: stripeSession.url }

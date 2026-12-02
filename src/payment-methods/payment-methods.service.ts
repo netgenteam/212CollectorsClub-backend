@@ -12,6 +12,12 @@ import type { AuditCollector } from '../audit/audit.service.js';
 import { adminActor, payload } from '../audit/audit-events.js';
 import { PaymentMethodsCache } from './payment-methods-cache.js';
 import {
+  MANUAL_KEY_BY_SNAPSHOT_METHOD,
+  SNAPSHOT_METHOD_BY_KEY,
+  type PaymentSnapshot,
+  type SnapshotMethod,
+} from './payment-instructions.js';
+import {
   isSupportedPair,
   MANUAL_PAYMENT_METHODS,
   validateAddress,
@@ -27,6 +33,18 @@ export const PAYMENT_METHOD_LOCK_BUDGET_MS = 5_000;
 export const DEFAULT_ONCHAIN_MAX_WALLETS = 5;
 
 const logger = new Logger('PaymentMethods');
+
+export interface PublicPaymentMethod {
+  code: string;
+  label: string;
+  options?: { asset: string; network: string; label: string }[];
+}
+
+export const PUBLIC_LABELS: Readonly<Record<SnapshotMethod, string>> = {
+  pago_movil: 'Pago Móvil',
+  binance_pay: 'Binance Pay',
+  binance_onchain: 'Binance (blockchain)',
+};
 
 /** `PAYMENT_ONCHAIN_MAX_WALLETS` (default 5, integer 1..20; anything else falls back with a warning). */
 export function onchainMaxWallets(): number {
@@ -224,19 +242,102 @@ export class PaymentMethodsService {
     }
   }
 
-  /** Story 23.3 (AD-115): snapshot resolution at checkout. Signature only. */
-  /* eslint-disable @typescript-eslint/no-unused-vars -- signature-only stub */
-  resolveForCheckout(
-    _tx: Tx,
-    _rail: string,
-    _asset?: string,
-    _network?: string,
-  ): Promise<never> {
-    return Promise.reject(
-      new Error('PaymentMethodsService.resolveForCheckout: story 23.3'),
-    );
+  /**
+   * Story 23.3 (AD-115): inside the checkout transaction and BEFORE any stock is locked. Takes
+   * `FOR SHARE` on the method's config row (a concurrent PUT, which holds `FOR UPDATE`, either
+   * finishes first or waits for this transaction), reads the wallets through `tx` and returns the
+   * snapshot (without `amountUsd`, which the caller completes). Never reads the public cache.
+   * 422 PAYMENT_METHOD_UNAVAILABLE / PAYMENT_WALLET_UNAVAILABLE.
+   */
+  async resolveForCheckout(
+    tx: Tx,
+    rail: SnapshotMethod,
+    asset?: string,
+    network?: string,
+  ): Promise<Omit<PaymentSnapshot, 'amountUsd'>> {
+    const key = MANUAL_KEY_BY_SNAPSHOT_METHOD[rail];
+    const unavailable = () =>
+      err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'PAYMENT_METHOD_UNAVAILABLE',
+        'This payment method is not available right now.',
+        { method: rail },
+      );
+    const rows = await tx.$queryRaw<ConfigRow[]>`
+      SELECT "method", "enabled", "data", "version", "updatedAt"
+      FROM "Payment_Method_Configs" WHERE "method" = ${key}::"ManualPaymentMethod" FOR SHARE`;
+    const cfg = rows[0];
+    if (!cfg) throw unavailable();
+    const data = asData(cfg.data);
+    const onchain = key === 'BINANCE_ONCHAIN';
+    const wallets = onchain
+      ? await tx.paymentMethodWallet.findMany({
+          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        })
+      : [];
+    if (
+      !evaluateAvailability(key, { enabled: cfg.enabled, data }, wallets)
+        .isAvailable
+    )
+      throw unavailable();
+    const base: Omit<PaymentSnapshot, 'amountUsd'> = {
+      v: 1,
+      method: rail,
+      configVersion: cfg.version,
+      capturedAt: new Date().toISOString(),
+      data: { ...data },
+    };
+    if (!onchain) return base;
+    const w = wallets.find((x) => x.asset === asset && x.network === network);
+    if (!w || !w.active)
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'PAYMENT_WALLET_UNAVAILABLE',
+        'The selected asset and network are not available.',
+        { asset: asset ?? null, network: network ?? null },
+      );
+    return {
+      ...base,
+      wallet: {
+        asset: w.asset,
+        network: w.network,
+        address: w.address,
+        memo: w.memo,
+      },
+    };
   }
-  /* eslint-enable @typescript-eslint/no-unused-vars */
+
+  /**
+   * Story 23.3 (AD-115, A128): the PUBLIC list of available manual methods (no stripe; the controller
+   * appends it). Cached in memory (TTL 30 s, cleared after every effective config commit). Contains no
+   * IDs, addresses, Pay IDs, phones or inactive wallets.
+   */
+  async listPublicManual(): Promise<PublicPaymentMethod[]> {
+    const cached = this.cache.get<PublicPaymentMethod[]>();
+    if (cached) return cached;
+    const generation = this.cache.generation;
+    const records = await this.getAll();
+    const list: PublicPaymentMethod[] = [];
+    for (const r of records) {
+      if (!r.isAvailable) continue;
+      const code = SNAPSHOT_METHOD_BY_KEY[r.method];
+      if (r.method === 'BINANCE_ONCHAIN') {
+        list.push({
+          code,
+          label: PUBLIC_LABELS[code],
+          options: (r.wallets ?? [])
+            .filter((w) => w.active)
+            .map((w) => ({
+              asset: w.asset,
+              network: w.network,
+              label: `${w.asset} (${w.network})`,
+            })),
+        });
+      } else list.push({ code, label: PUBLIC_LABELS[code] });
+    }
+    this.cache.set(list, Date.now(), generation);
+    return list;
+  }
 
   private async apply(
     tx: Tx,

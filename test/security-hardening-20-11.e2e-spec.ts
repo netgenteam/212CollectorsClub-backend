@@ -166,7 +166,7 @@ describe('STRIPE_ENABLED=false: DisabledStripeClient (Story 20.11)', () => {
     await app.close();
   });
 
-  it('checkout by Stripe answers 503 STRIPE_DISABLED before creating anything', async () => {
+  it('checkout by Stripe answers 422 PAYMENT_METHOD_UNAVAILABLE (Story 23.3) before creating anything', async () => {
     const res = await request(app.getHttpServer())
       .post('/api/v1/checkout')
       .send(
@@ -180,10 +180,11 @@ describe('STRIPE_ENABLED=false: DisabledStripeClient (Story 20.11)', () => {
           recipientPhone: '0414-7654321',
         }),
       );
-    expect(res.status).toBe(503);
-    expect((res.body as { errorCode: string }).errorCode).toBe(
-      'STRIPE_DISABLED',
-    );
+    expect(res.status).toBe(422);
+    expect(res.body as { errorCode: string; details: unknown }).toMatchObject({
+      errorCode: 'PAYMENT_METHOD_UNAVAILABLE',
+      details: { method: 'stripe' },
+    });
   });
 
   it('the webhook rejects even a correctly signed request', async () => {

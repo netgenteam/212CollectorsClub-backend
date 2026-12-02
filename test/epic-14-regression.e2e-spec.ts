@@ -313,7 +313,7 @@ describe('Epic 14 regression (e2e, Story 14.7)', () => {
     ).toMatchObject({ stock: 3, heldQty: 2 });
   });
 
-  it('AC7: retired webhook route 404s; OpenAPI has no retired-rail string and rails are pago_movil/stripe', async () => {
+  it('AC7: retired webhook route 404s; OpenAPI has no retired-rail string and rails are pago_movil/stripe/binance_*', async () => {
     await request(server())
       .post(`/api/v1/payments/${RETIRED}/webhook`)
       .send({})
@@ -328,10 +328,17 @@ describe('Epic 14 regression (e2e, Story 14.7)', () => {
     expect(rails.length).toBeGreaterThan(0);
     for (const e of rails) {
       expect([...e].sort()).toEqual(expect.arrayContaining(['stripe']));
-      expect(e.map((v) => v.toLowerCase()).sort()).toEqual([
-        'pago_movil',
-        'stripe',
-      ]);
+      // Story 23.3 added the two manual Binance rails (order views follow in 23.4); the retired
+      // one stays absent: every enum is pago_movil + stripe, optionally with the Binance rails.
+      const vals = e.map((v) => v.toLowerCase()).sort();
+      expect(vals).toEqual(expect.arrayContaining(['pago_movil', 'stripe']));
+      for (const v of vals)
+        expect([
+          'pago_movil',
+          'stripe',
+          'binance_pay',
+          'binance_onchain',
+        ]).toContain(v);
     }
   });
 });

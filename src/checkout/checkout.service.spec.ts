@@ -14,6 +14,7 @@ import {
   CheckoutFulfillmentType,
   CheckoutPaymentRail,
 } from './dto/checkout.dto.js';
+import { PaymentMethodsService } from '../payment-methods/payment-methods.service.js';
 import { FxRateService } from '../fx/fx-rate.service.js';
 import { ShippingValidationService } from '../shipping/shipping-validation.service.js';
 import { ConsentService } from '../legal/consent.service.js';
@@ -105,7 +106,9 @@ describe('CheckoutService', () => {
   };
   let stripeClient: {
     createCheckoutSession: ReturnType<typeof vi.fn>;
+    disabled?: boolean;
   };
+  let paymentMethods: { resolveForCheckout: ReturnType<typeof vi.fn> };
 
   beforeEach(async () => {
     tx = {
@@ -122,6 +125,15 @@ describe('CheckoutService', () => {
       order: { update: vi.fn() },
     };
     stripeClient = { createCheckoutSession: vi.fn() };
+    paymentMethods = {
+      resolveForCheckout: vi.fn().mockResolvedValue({
+        v: 1,
+        method: 'pago_movil',
+        configVersion: 1,
+        capturedAt: '2026-01-01T00:00:00.000Z',
+        data: { bankName: 'Banco X', holderIdDoc: 'V-12345678' },
+      }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -130,6 +142,7 @@ describe('CheckoutService', () => {
         { provide: STRIPE_CLIENT, useValue: stripeClient },
         { provide: AuditService, useValue: fakeAudit(prisma) },
         { provide: ShippingValidationService, useValue: {} },
+        { provide: PaymentMethodsService, useValue: paymentMethods },
         { provide: IdDocCryptoService, useValue: makeTestCrypto() },
         {
           provide: ConsentService,
@@ -456,6 +469,191 @@ describe('CheckoutService', () => {
       };
       expect(orderCreateArg.data.status).toBe('PENDING_VERIFICATION');
       expect(orderCreateArg.data.paymentRail).toBe('PAGO_MOVIL');
+    });
+  });
+
+  describe('manual rails and snapshot (Story 23.3)', () => {
+    const oneItemCart = () =>
+      tx.cart.findFirst.mockResolvedValue({
+        id: 'cart-1',
+        items: [buildCartItem({ quantity: 2, priceUsd: '10.00' })],
+      });
+    const snap = (method: string, extra: object = {}) => ({
+      v: 1,
+      method,
+      configVersion: 4,
+      capturedAt: '2026-01-01T00:00:00.000Z',
+      data: {},
+      ...extra,
+    });
+
+    it('binance_pay: PENDING_VERIFICATION, no FX/VES, snapshot with amountUsd, instructions from the snapshot', async () => {
+      oneItemCart();
+      paymentMethods.resolveForCheckout.mockResolvedValue(
+        snap('binance_pay', {
+          data: { payId: '123456', displayName: 'Tienda' },
+        }),
+      );
+      tx.order.create.mockResolvedValue({
+        id: 'order-1',
+        paymentRail: 'BINANCE_PAY',
+      });
+
+      const r = await service.checkout(
+        'cart-1',
+        buildPickupDto({ paymentRail: CheckoutPaymentRail.BINANCE_PAY }),
+      );
+
+      const data = (
+        tx.order.create.mock.calls[0] as [{ data: Record<string, unknown> }]
+      )[0].data;
+      expect(data.paymentRail).toBe('BINANCE_PAY');
+      expect(data.status).toBe('PENDING_VERIFICATION');
+      expect(data.fxRateVesPerUsd).toBeNull();
+      expect(data.totalVes).toBeNull();
+      expect(data.paymentSnapshot).toMatchObject({
+        v: 1,
+        method: 'binance_pay',
+        configVersion: 4,
+        amountUsd: '20.00',
+      });
+      expect(tx.fxRateSetting.findUnique).not.toHaveBeenCalled();
+      expect(r.totalVes).toBeNull();
+      expect(r.paymentInstructions).toMatchObject({
+        method: 'binance_pay',
+        payId: '123456',
+        amountUsd: '20.00',
+      });
+      expect(r.stripe).toBeNull();
+    });
+
+    it('binance_onchain passes the (asset, network) pair, uppercased, to resolveForCheckout', async () => {
+      oneItemCart();
+      paymentMethods.resolveForCheckout.mockResolvedValue(
+        snap('binance_onchain', {
+          wallet: {
+            asset: 'USDT',
+            network: 'TRC20',
+            address: 'Tx',
+            memo: null,
+          },
+        }),
+      );
+      tx.order.create.mockResolvedValue({
+        id: 'order-1',
+        paymentRail: 'BINANCE_ONCHAIN',
+      });
+      const r = await service.checkout(
+        'cart-1',
+        buildPickupDto({
+          paymentRail: CheckoutPaymentRail.BINANCE_ONCHAIN,
+          paymentAsset: 'usdt',
+          paymentNetwork: 'trc20',
+        }),
+      );
+      expect(paymentMethods.resolveForCheckout).toHaveBeenCalledWith(
+        tx,
+        'binance_onchain',
+        'USDT',
+        'TRC20',
+      );
+      expect(r.paymentInstructions).toMatchObject({
+        method: 'binance_onchain',
+        address: 'Tx',
+      });
+    });
+
+    it('pago_movil keeps FX/totalVes and gets amountVes in its instructions', async () => {
+      oneItemCart();
+      const r = await service.checkout('cart-1', buildPickupDto());
+      expect(r.totalVes).toBe(4000);
+      expect(r.paymentInstructions).toMatchObject({
+        method: 'pago_movil',
+        reference: 'order-1',
+        amountUsd: '20.00',
+        amountVes: 4000,
+      });
+    });
+
+    it('an unavailable method stops the checkout before the Order and any stock hold', async () => {
+      oneItemCart();
+      paymentMethods.resolveForCheckout.mockRejectedValue(
+        Object.assign(new Error('x'), { status: 422 }),
+      );
+      await expect(
+        service.checkout('cart-1', buildPickupDto()),
+      ).rejects.toMatchObject({ status: 422 });
+      expect(tx.order.create).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(tx.stockHold.create).not.toHaveBeenCalled();
+    });
+
+    it('binance_onchain without asset/network => 400 PAYMENT_WALLET_REQUIRED, DB untouched', async () => {
+      await expect(
+        service.checkout(
+          'cart-1',
+          buildPickupDto({ paymentRail: CheckoutPaymentRail.BINANCE_ONCHAIN }),
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { errorCode: 'PAYMENT_WALLET_REQUIRED' },
+      });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      CheckoutPaymentRail.PAGO_MOVIL,
+      CheckoutPaymentRail.BINANCE_PAY,
+      CheckoutPaymentRail.STRIPE,
+    ])(
+      'paymentAsset with %s => 400 PAYMENT_WALLET_NOT_ALLOWED',
+      async (rail) => {
+        await expect(
+          service.checkout(
+            'cart-1',
+            buildPickupDto({ paymentRail: rail, paymentAsset: 'USDT' }),
+          ),
+        ).rejects.toMatchObject({
+          status: 400,
+          response: { errorCode: 'PAYMENT_WALLET_NOT_ALLOWED' },
+        });
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      },
+    );
+
+    it('stripe with STRIPE_ENABLED=false => 422 PAYMENT_METHOD_UNAVAILABLE (details.method=stripe), nothing created', async () => {
+      stripeClient.disabled = true;
+      await expect(
+        service.checkout(
+          'cart-1',
+          buildPickupDto({ paymentRail: CheckoutPaymentRail.STRIPE }),
+        ),
+      ).rejects.toMatchObject({
+        status: 422,
+        response: {
+          errorCode: 'PAYMENT_METHOD_UNAVAILABLE',
+          details: { method: 'stripe' },
+        },
+      });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('stripe never resolves a manual method and has no snapshot', async () => {
+      oneItemCart();
+      tx.order.create.mockResolvedValue({
+        id: 'order-1',
+        paymentRail: 'STRIPE',
+      });
+      await service.checkout(
+        'cart-1',
+        buildPickupDto({ paymentRail: CheckoutPaymentRail.STRIPE }),
+      );
+      expect(paymentMethods.resolveForCheckout).not.toHaveBeenCalled();
+      expect(
+        (
+          tx.order.create.mock.calls[0] as [{ data: Record<string, unknown> }]
+        )[0].data.paymentSnapshot,
+      ).toBeUndefined();
     });
   });
 

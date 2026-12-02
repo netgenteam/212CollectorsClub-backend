@@ -15,6 +15,8 @@ export default defineConfig({
       './test/helpers/assert-test-db.ts',
       // Story 20.7 round 4: no real `@Cron` ticks during the other suites (see the file).
       './test/helpers/stop-crons-global.ts',
+      // Story 23.3: Pago Móvil configured and enabled (the placeholder account no longer exists).
+      './test/helpers/enable-pago-movil.ts',
     ],
     // Shared dev Postgres: specs mutate stock/orders, so files run serially (AD-48).
     fileParallelism: false,
