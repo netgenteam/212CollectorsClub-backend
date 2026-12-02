@@ -326,7 +326,7 @@ production go-live.
 | Variable | Meaning |
 |---|---|
 | `STRIPE_SECRET_KEY` | `sk_test_...` (staging) / `sk_live_...` (production). Empty => in-memory fake client in development and CI only; **with `NODE_ENV=production` an empty, placeholder or test-mode key stops the boot** (section 23.1). |
-| `STRIPE_ENABLED` | `false` switches the Stripe rail OFF on purpose (any environment): no Stripe variable needed, checkout by card answers `503 STRIPE_DISABLED`, the webhook rejects everything. Unset or `true` = on. Section 23.2. |
+| `STRIPE_ENABLED` | `false` switches the Stripe rail OFF on purpose (any environment): no Stripe variable needed, checkout by card answers `422 PAYMENT_METHOD_UNAVAILABLE` (antes de la 23.3: `503 STRIPE_DISABLED`), the webhook rejects everything. Unset or `true` = on. Section 23.2. |
 | `STRIPE_ALLOW_TEST_KEYS` | `true` lets a staging that runs with `NODE_ENV=production` use `sk_test_`/`rk_test_` keys. Never in the real production. |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret `whsec_...` of the dashboard webhook endpoint. **Mandatory whenever `STRIPE_SECRET_KEY` is set: the service refuses to boot otherwise.** |
 | `FRONTEND_URL` | Storefront base URL; Stripe's `success_url` / `cancel_url` are built from it. Must be the real public URL per environment. |
@@ -2658,7 +2658,7 @@ El texto fuente que siembra `pnpm seed:legal` (y `prisma:seed`) vive en `prisma/
 
 **Pendientes de Angel (decisiones y datos)**
 
-- [ ] **Datos de Pago Móvil PLACEHOLDER** en `src/checkout/pago-movil-instructions.constant.ts` (RIF `J-00000000-0`, teléfono `0412-0000000` y banco «PLACEHOLDER»): **bloquean el lanzamiento**. Reemplázalos por los reales y verifica que la pantalla de pago los muestra.
+- [ ] **Datos de cobro de Pago Móvil (configurados en el admin, ya no en código).** La antigua constante con datos de ejemplo **se retiró del código en la story 23.3**: los datos reales se cargan en `/admin/metodos-pago` y, **mientras Pago Móvil no esté configurado y activado, el checkout no vende** (§25.3). Antes de abrir ventas: configurarlo, activarlo y comprobar que `GET /api/v1/checkout/payment-methods` lo lista y que la pantalla de pago muestra los datos reales (§25.5).
 - [ ] **Rotar las credenciales reales del `.env`** de desarrollo (12.5 D): Stripe y su secreto de webhook, `TCGAPI_KEY`, SMTP, contraseñas de BD y de admin, secretos de sesión. Las de producción no deben haber pasado por esa máquina.
 - [ ] **Generar las claves `IDDOC_*` de producción** con `openssl rand -base64 32` (22.2 paso 1) y guardarlas en un gestor de secretos fuera del servidor. Ojo: `pnpm iddoc:keys` es de **uso local** y se niega a correr con `NODE_ENV=production` (15.4); no sirve para el servidor.
 - [ ] **`CHECKOUT_REQUIRE_BUYER_ID=true` y `CHECKOUT_REQUIRE_SHIPPING=true` en producción**, en la misma ventana que el frontend de 20.9 (22.2 paso 5; 12.4 y 16.2).
@@ -2755,7 +2755,7 @@ Fuera de producción **nada cambia** (desarrollo y los e2e, que corren con `NODE
 Angel aún no ha confirmado si Stripe operará al lanzar. **Decisión:** producción nunca arranca con el cliente falso; si Stripe no se usa, se declara **explícitamente** con `STRIPE_ENABLED=false`. Entonces:
 
 - no hace falta ninguna variable de Stripe (se ignoran);
-- `POST /api/v1/checkout` con `paymentRail=stripe` responde **503 `STRIPE_DISABLED`** antes de crear nada (sin pedido ni reserva de stock); el riel `pago_movil` no cambia;
+- `POST /api/v1/checkout` con `paymentRail=stripe` responde **422 `PAYMENT_METHOD_UNAVAILABLE`** (hasta la story 23.3 era 503 `STRIPE_DISABLED`; ver §25) antes de crear nada (sin pedido ni reserva de stock); el riel `pago_movil` no cambia;
 - `POST /api/v1/payments/stripe/webhook` rechaza **todo** con 400 `STRIPE_SIGNATURE_INVALID`, aunque la firma sea «válida» (nadie puede firmar contra un secreto que no existe);
 - el arranque deja un `WARN` (`STRIPE_ENABLED=false: the Stripe rail is OFF`).
 
@@ -2880,3 +2880,87 @@ El código nuevo es compatible con la BD anterior solo hacia adelante: **primero
 ### 24.6 Riesgos conocidos
 
 R1 nombre exacto (24.2); R3 la confirmación FX acepta un valor repetido en dos fechas distintas (mitigado: evento `FX_RATE_CHANGED` auditado con `confirmedAfterRejection`, y `accept-rejected`/`MANUAL` disponibles); R4 sin referencia vigente (feed parado > 96 h) no hay guard de variación (lo cubre `stale/hardStale`); R6 imágenes sin recolección de huérfanas.
+
+## 25. Epic 23: métodos de pago manuales configurables (Story 23.5)
+
+Contrato para el frontend (rutas, errores, instrucciones, snapshot): [`docs/api-payment-methods.md`](./api-payment-methods.md). Sustituye al bloque de datos fijos de Pago Móvil: ahora Pago Móvil, Binance Pay y Binance on-chain (USDT/USDC/FDUSD por red) se configuran y activan desde el admin (`/admin/metodos-pago`, API `/api/v1/admin/payment-methods`).
+
+### 25.1 Migraciones (`prisma migrate deploy`)
+
+Dos migraciones, en orden de timestamp, ambas aditivas (no tocan filas existentes):
+
+1. `20261202100000_add_manual_payment_rails`: añade `BINANCE_PAY` y `BINANCE_ONCHAIN` al enum `PaymentRail`. **Los valores de un enum de PostgreSQL no se pueden quitar: esta migración es irreversible** (los valores sobrantes son inofensivos y se dejan, incluso al volver atrás).
+2. `20261202110000_add_payment_methods`: enum `ManualPaymentMethod`, tablas `Payment_Method_Configs` y `Payment_Method_Wallets`, columnas `Orders.paymentSnapshot`, `Proof_Of_Payments.reference` y `referenceKey` (+ índice) y la **siembra de 3 filas apagadas y vacías** (idempotente).
+
+Haz `pg_dump` antes. Verifica con `prisma migrate status` («Database schema is up to date!»).
+
+### 25.2 Variables de entorno nuevas (opcionales; la fuente es `.env.example`)
+
+| Variable | Default | Efecto |
+|---|---|---|
+| `PAYMENT_ONCHAIN_MAX_WALLETS` | 5 | Máximo de billeteras on-chain (entero 1..20; otro valor ⇒ default + `WARN`). Pasarse ⇒ `422 PAYMENT_WALLETS_LIMIT`. |
+| `PAYMENT_QR_MAX_BYTES` | 2097152 (2 MB) | Tamaño máximo del QR de Binance Pay (`413 PAYMENT_QR_TOO_LARGE`); no positivo o no numérico ⇒ default. |
+
+Se leen al arrancar (cambiarlas exige reiniciar). Ninguna es obligatoria. `STRIPE_ENABLED` no cambia, pero su efecto con `false` sí (§25.6).
+
+**Directorio nuevo `uploads/public/payment-methods/`** (QR de Binance Pay): mismo volumen persistente y **misma copia de seguridad** que `uploads/public/landing/` y `uploads/public/simulator/` (un deploy no debe vaciarlo; perderlo deja el QR roto en las órdenes nuevas y en las ya creadas, cuyo snapshot guarda la URL). Las imágenes huérfanas no se borran.
+
+### 25.3 Paso obligatorio antes de abrir ventas: configurar y activar Pago Móvil (A120)
+
+Tras migrar, **los tres métodos arrancan apagados y vacíos**, y el comprador solo ve «Sin métodos de pago disponibles» (el checkout responde `422 PAYMENT_METHOD_UNAVAILABLE`; no se crea ninguna orden). Ya no existen datos de cobro por defecto. Por tanto, **antes de abrir ventas**:
+
+1. Entrar al admin → Métodos de pago → **Pago Móvil**: banco, código, teléfono, cédula/RIF del titular y nombre del titular (los reales) → activar. Si falta un campo el admin responde `422 PAYMENT_METHOD_INCOMPLETE` con `missing[]`.
+2. Opcional: Binance Pay (Pay ID, nombre, QR) y Binance on-chain (al menos una billetera activa). Cada uno se activa por separado y solo se ofrece si está completo.
+3. Verificar (§25.5).
+
+Si el despliegue sube con ventas abiertas y nadie activó Pago Móvil, **no se pierde ninguna venta ya hecha**, pero no se podrán crear órdenes nuevas hasta activarlo.
+
+### 25.4 Orden de despliegue
+
+1. Backup de la BD (`pg_dump`) y del directorio `uploads/`.
+2. Desplegar el **backend primero** (con `prisma migrate deploy`, 25.1) y reiniciar. El frontend viejo sigue funcionando para Pago Móvil, pero **no puede reportar la referencia** en las órdenes nuevas (que ya traen snapshot y la exigen: `400 PAYMENT_REFERENCE_REQUIRED`), así que la ventana entre backend y frontend debe ser corta o sin ventas.
+3. Configurar y activar Pago Móvil en el admin (25.3) — el panel del admin nuevo llega con el frontend; mientras tanto la API admin (`PUT /admin/payment-methods/pago-movil`) permite hacerlo.
+4. Desplegar el **frontend** (stories 23.6–23.8: panel admin, selector de método y pantalla de pago).
+5. Verificación posterior (25.5).
+
+No despliegues el frontend nuevo contra un backend sin migrar: su selector llamaría a rutas inexistentes.
+
+### 25.5 Verificación posterior
+
+| Comprobación | Esperado |
+|---|---|
+| `prisma migrate status` | «Database schema is up to date!». |
+| `GET /api/v1/admin/payment-methods` | Los tres métodos; Pago Móvil con `enabled: true`, `isAvailable: true`, `missing: []`. |
+| `GET /api/v1/checkout/payment-methods` | **No vacío**: contiene `pago_movil` (y los demás que hayas activado; `stripe` solo si `STRIPE_ENABLED` no es `false`). Sin direcciones, Pay ID ni teléfonos. |
+| Checkout de prueba | Una compra de bajo importe con cada método activado devuelve `paymentInstructions` con los datos configurados; la orden queda en `pending_verification`. Cancela/rechaza la orden de prueba para liberar el stock. |
+| Aviso de red | En on-chain, la pantalla muestra `networkWarning` («Envía únicamente USDT por la red TRC20...») junto a la dirección. |
+| Reporte | Subir un comprobante con `reference` válida da 201; sin `reference`, `400 PAYMENT_REFERENCE_REQUIRED`. |
+| Auditoría | Los eventos `PAYMENT_METHOD_ENABLED` / `PAYMENT_METHOD_DISABLED` / `PAYMENT_METHOD_CONFIG_UPDATED` aparecen en `/admin/audit` (solo nombres de campos y contadores; ningún valor, dirección ni Pay ID). |
+| Swagger (fuera de producción) | `/api/docs` lista `admin/payment-methods` (4 rutas) y `checkout/payment-methods`. |
+
+### 25.6 Cambio visible: Stripe apagado responde 422, no 503
+
+Con `STRIPE_ENABLED=false`, `POST /checkout` con `paymentRail=stripe` responde ahora **`422 PAYMENT_METHOD_UNAVAILABLE`** (antes `503 STRIPE_DISABLED`; ver §23.2). Y `GET /checkout/payment-methods` ya **no incluye `stripe`**, así que el frontend nuevo oculta la tarjeta por sí mismo. Alertas o monitores que vigilaban el 503 deben actualizarse.
+
+### 25.7 Volver atrás (rollback)
+
+Primero vuelve a desplegar la versión anterior del backend (y del frontend) y **después**, si hace falta, revierte el SQL. Lo recomendado es **no revertir**: las tablas y columnas nuevas no estorban al código anterior. Pero ojo: la versión anterior del backend **no conoce `Payment_Method_Configs`** y volvería a mostrar los datos fijos de Pago Móvil que ya se retiraron, es decir, un rollback del código **no** devuelve un cobro configurado; hay que verificar a mano a qué cuenta cobra.
+
+- `20261202110000_add_payment_methods` (rollback manual, probado en un clon; se pierden las configuraciones, los snapshots de pago y las referencias reportadas, así que haz antes `pg_dump` de esas tablas y columnas): `DROP INDEX "Proof_Of_Payments_referenceKey_idx"; ALTER TABLE "Proof_Of_Payments" DROP COLUMN "reference", DROP COLUMN "referenceKey"; ALTER TABLE "Orders" DROP COLUMN "paymentSnapshot"; DROP TABLE "Payment_Method_Wallets", "Payment_Method_Configs"; DROP TYPE "ManualPaymentMethod";`
+- `20261202100000_add_manual_payment_rails`: **irreversible** (valores de enum). Déjala. Mientras existan órdenes con `paymentRail` `BINANCE_PAY`/`BINANCE_ONCHAIN` el código anterior no sabría interpretarlas.
+- Tras un `DROP` manual, borra la fila de `_prisma_migrations` (`DELETE FROM _prisma_migrations WHERE migration_name = '...'`) para que `migrate deploy` pueda reaplicarla.
+
+### 25.8 Checklist de auditoría y operación
+
+- [ ] Los eventos `PAYMENT_METHOD_*` quedan en la cadena de auditoría con el id del admin, y **nunca** traen direcciones, Pay ID, teléfonos ni cédulas (la verificación de cadena `full` sigue en OK).
+- [ ] Las confirmaciones y rechazos de pago (`PAYMENT_PAGO_MOVIL_CONFIRMED|REJECTED`, nombre histórico válido para los tres métodos) llevan `paymentRail` y no la referencia reportada.
+- [ ] Una orden conserva sus instrucciones originales aunque el admin cambie o desactive el método después (snapshot): si cambias de cuenta de cobro, avisa a quien revisa pagos de que las órdenes anteriores se cobran a la cuenta **vieja**.
+- [ ] Las referencias reportadas se reservan mientras la orden esté activa (`pending_verification`, `paid`, `fulfilled`) y se liberan al rechazar, expirar o cancelar. Incluso las de reenvíos anteriores de la **misma** orden quedan reservadas hasta entonces: un comprador que se equivoca y reenvía no libera la referencia mal escrita.
+- [ ] `paymentInstructions.reference` en Pago Móvil es el **id de la orden** (concepto de la transferencia), no el número de operación que reporta el comprador (campo `reference` del comprobante). No los confundas al conciliar.
+- [ ] Binance no tiene total en bolívares: la conciliación (`/admin/orders/reconciliation`) agrupa por riel y `totalVes` es `null`/0 para `binance_pay` y `binance_onchain`.
+- [ ] No hay verificación on-chain automática: un administrador revisa el hash/comprobante a mano antes de confirmar.
+- [ ] Copia de seguridad de `uploads/public/payment-methods/` incluida.
+
+### 25.9 Pruebas de este epic
+
+`test/epic-23-regression.e2e-spec.ts` (criterios de PRD §24.7 de punta a punta) y `test/api-payment-methods-doc.e2e-spec.ts` (ejecuta los ejemplos, rutas y errores de `docs/api-payment-methods.md` contra el sistema real y contra Swagger).

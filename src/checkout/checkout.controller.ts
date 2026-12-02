@@ -44,7 +44,8 @@ export class CheckoutController {
   })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
-    summary: 'Check out the current cart (Pago Móvil or Stripe)',
+    summary:
+      'Check out the current cart (Pago Móvil, Binance Pay, Binance on-chain or Stripe)',
     description:
       "Creates an Order from the caller's cart (identified by the signed cartId cookie; with a valid customer session cookie `cc_session` it is the ACCOUNT's cart instead, the order is linked to the account, and a verified email is required — Story 12.6; an invalid/expired session behaves as a guest), re-validating stock for every line at this exact moment (not the add-to-cart-time check). paymentRail=pago_movil (Story 4.1): an Order+OrderLines are created with a price/FX snapshot that is never recomputed, a StockHold is atomically reserved per line (AD-6), the Order enters pending_verification directly, and the response carries Pago Móvil payment instructions. paymentRail=stripe (Story 14.4/14.5b): no FX/VES snapshot, a StockHold is reserved per line (AD-50), the Order enters the transient payment_processing state, a Stripe Checkout Session is created server-side, and the response carries stripe.url to redirect the buyer to — the payment is later confirmed independently via POST /api/v1/payments/stripe/webhook, never by trusting the frontend. Delivery (the default; fulfillmentType=pickup is retired and answers 400 PICKUP_NOT_SUPPORTED) takes either the legacy flat address (addressLine1/city/state, accepted unless CHECKOUT_REQUIRE_SHIPPING=true, then 400 SHIPPING_REQUIRED) or the Epic 17 agency shipping format (customerAddressId for a logged-in customer, or shippingAgencyId + deliveryMode + recipientIdDoc + state + municipality ...); the shipping data is snapshotted on the order. Orthogonal to paymentRail. On success (either rail): the cart is cleared and the response carries a one-time orderAccessToken (only its hash is persisted server-side — save it, it is not recoverable later).",
   })
@@ -57,7 +58,7 @@ export class CheckoutController {
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
     description:
-      'Malformed body: invalid paymentRail/fulfillmentType, missing recipientName, or fulfillmentType=delivery with a missing address field.',
+      'Malformed body: invalid paymentRail/fulfillmentType, missing recipientName, or fulfillmentType=delivery with a missing address field. errorCode PAYMENT_WALLET_REQUIRED (Story 23.3): binance_onchain without paymentAsset/paymentNetwork (`details.missing[]`). errorCode PAYMENT_WALLET_NOT_ALLOWED: paymentAsset/paymentNetwork with any other rail.',
   })
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
@@ -77,7 +78,7 @@ export class CheckoutController {
   @ApiResponse({
     status: HttpStatus.UNPROCESSABLE_ENTITY,
     description:
-      'errorCode EMPTY_CART — there is no cart cookie, or it resolves to an empty/expired cart.',
+      'errorCode EMPTY_CART — there is no cart cookie, or it resolves to an empty/expired cart. OR errorCode PAYMENT_METHOD_UNAVAILABLE (Story 23.3) — the chosen rail is not enabled/complete (or paymentRail=stripe with STRIPE_ENABLED=false; before Story 23.3 that case was 503 STRIPE_DISABLED); `details.method`. OR errorCode PAYMENT_WALLET_UNAVAILABLE — binance_onchain with an (asset, network) pair that is not active; `details.asset/network`. Nothing is created.',
   })
   @ApiResponse({
     status: HttpStatus.CONFLICT,

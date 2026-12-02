@@ -30,7 +30,7 @@ export const stripeClientProvider: Provider = {
       !isStripeEnabled({ STRIPE_ENABLED: configService.get('STRIPE_ENABLED') })
     ) {
       logger.warn(
-        'STRIPE_ENABLED=false: the Stripe rail is OFF. Checkout by Stripe answers 503 STRIPE_DISABLED and the webhook rejects every request.',
+        'STRIPE_ENABLED=false: the Stripe rail is OFF. Checkout by Stripe answers 422 PAYMENT_METHOD_UNAVAILABLE and the webhook rejects every request.',
       );
       return new DisabledStripeClient();
     }
