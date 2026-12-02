@@ -14,6 +14,14 @@ export class ProofOfPaymentDto {
 
   @ApiProperty({ example: '2026-09-24T17:41:08.000Z' })
   createdAt: string;
+
+  @ApiProperty({
+    example: '00123456',
+    nullable: true,
+    description:
+      'Story 23.4: payment reference reported with this upload (Pago Móvil reference, Binance Pay order id or on-chain TX hash). Null on proofs without one (orders from before Epic 23).',
+  })
+  reference: string | null;
 }
 
 /**

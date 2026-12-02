@@ -170,6 +170,8 @@ describe('AdminOrdersController — Story 9.2 payment decisions (e2e)', () => {
     await request(app.getHttpServer())
       .post(`/api/v1/orders/${orderId}/proof-of-payment`)
       .set('Authorization', `Bearer ${orderAccessToken}`)
+      // Story 23.4: a payment reference is required on orders with a snapshot (unique per active order).
+      .field('reference', `${Date.now()}${Math.floor(Math.random() * 1e6)}`)
       .attach('file', VALID_PNG_BUFFER, {
         filename: 'transferencia.png',
         contentType: 'image/png',

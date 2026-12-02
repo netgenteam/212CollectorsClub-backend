@@ -68,6 +68,7 @@ describe('AdminOrderPaymentService', () => {
           totalUsd: new Prisma.Decimal('12.5'),
           totalVes: new Prisma.Decimal('4567.8'),
           fxRateVesPerUsd: new Prisma.Decimal('365.4'),
+          paymentRail: 'PAGO_MOVIL',
           proofOfPayments: [{ id: 'proof-1' }],
         }),
       },

@@ -196,6 +196,36 @@ export class AdminOrdersService {
     return (await this.prisma.order.count({ where: { id: orderId } })) > 0;
   }
 
+  /** Story 23.4 (AD-116): frozen payment snapshot + every proof (with its reference), newest first. */
+  async getPaymentReview(orderId: string): Promise<{
+    paymentSnapshot: Record<string, unknown> | null;
+    proofsOfPayment: {
+      id: string;
+      mimeType: string;
+      sizeBytes: number;
+      createdAt: string;
+      reference: string | null;
+    }[];
+  }> {
+    const order = await this.prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: {
+        paymentSnapshot: true,
+        proofOfPayments: { orderBy: { createdAt: 'desc' } },
+      },
+    });
+    return {
+      paymentSnapshot: order.paymentSnapshot as Record<string, unknown> | null,
+      proofsOfPayment: order.proofOfPayments.map((p) => ({
+        id: p.id,
+        mimeType: p.mimeType,
+        sizeBytes: p.sizeBytes,
+        createdAt: p.createdAt.toISOString(),
+        reference: p.reference,
+      })),
+    };
+  }
+
   /** Story 14.5b (AD-50): true when this Order has a refund_pending_* event. */
   async hasRefundPending(orderId: string): Promise<boolean> {
     return (await this.refundPendingOrderIds([orderId])).length > 0;

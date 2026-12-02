@@ -47,6 +47,8 @@ export enum AdminOrderStatusFilter {
  */
 export enum AdminOrderPaymentRailFilter {
   PAGO_MOVIL = 'pago_movil',
+  BINANCE_PAY = 'binance_pay',
+  BINANCE_ONCHAIN = 'binance_onchain',
   STRIPE = 'stripe',
 }
 

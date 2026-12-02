@@ -22,7 +22,7 @@ export class AdminOrderListItemDto {
 
   @ApiProperty({
     example: 'pago_movil',
-    enum: ['pago_movil', 'stripe'],
+    enum: ['pago_movil', 'binance_pay', 'binance_onchain', 'stripe'],
   })
   paymentRail: string;
 

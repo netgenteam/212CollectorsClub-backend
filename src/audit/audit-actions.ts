@@ -27,6 +27,9 @@ const SELLER_PUBLIC = {
 /** `pagoMovilBank` is a bank name; only the word "movil" trips the key guard. */
 const PAGO_MOVIL_PUBLIC = {
   pagoMovilBank: [],
+  // Story 23.4 (AD-116): `pago_movil|binance_pay|binance_onchain`; the manual-payment events keep
+  // their PAYMENT_PAGO_MOVIL_* names for all three rails (A133, hash chain of Epic 20).
+  paymentRail: [],
 } as const satisfies PublicFields;
 
 /**

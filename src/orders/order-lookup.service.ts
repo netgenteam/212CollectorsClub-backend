@@ -2,6 +2,7 @@ import { stripIdDocFromName } from '../crypto/id-doc-in-name.js';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { ApiException } from '../common/api-exception.js';
 import { buildTrackingUrl } from '../shipping/tracking-url.js';
+import { buildPaymentInstructions } from '../payment-methods/payment-instructions.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { IdDocCryptoService } from '../crypto/id-doc-crypto.service.js';
 import type {
@@ -25,6 +26,11 @@ import {
  */
 const ORDER_INCLUDE = {
   lines: { orderBy: { createdAt: 'asc' } },
+  proofOfPayments: {
+    orderBy: { createdAt: 'desc' },
+    take: 1,
+    select: { reference: true },
+  },
   shippingAgency: {
     select: { name: true, code: true, trackingUrlTemplate: true },
   },
@@ -32,6 +38,7 @@ const ORDER_INCLUDE = {
 
 type OrderWithRelations = Order & {
   lines: OrderLine[];
+  proofOfPayments: { reference: string | null }[];
   shippingAgency: {
     name: string;
     code: string;
@@ -205,6 +212,8 @@ export class OrderLookupService {
       orderId: order.id,
       status: order.status.toLowerCase(),
       paymentRail: order.paymentRail.toLowerCase(),
+      paymentInstructions: buildPaymentInstructions(order),
+      reference: order.proofOfPayments[0]?.reference ?? null,
       fulfillment,
       totalUsd: Number(order.totalUsd),
       fxRateVesPerUsd:

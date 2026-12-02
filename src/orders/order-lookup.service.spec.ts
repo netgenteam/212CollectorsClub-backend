@@ -61,6 +61,8 @@ function buildOrderWithLines(
     shippingVersion: null,
     returnsVersion: null,
     termsAcceptedAt: null,
+    paymentSnapshot: null,
+    proofOfPayments: [],
     lines: [
       {
         productId: 'product-1',
@@ -127,6 +129,8 @@ describe('OrderLookupService', () => {
           trackingNumber: null,
           trackingUrl: null,
         },
+        paymentInstructions: null,
+        reference: null,
         totalUsd: 179.98,
         fxRateVesPerUsd: 40.5,
         totalVes: 7289.19,

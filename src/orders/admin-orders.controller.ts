@@ -239,11 +239,12 @@ export class AdminOrdersController {
         'Order not found.',
       );
     }
-    const [detail, refundPending] = await Promise.all([
+    const [detail, refundPending, review] = await Promise.all([
       this.orderLookup.getDetail(orderId),
       this.adminOrdersService.hasRefundPending(orderId),
+      this.adminOrdersService.getPaymentReview(orderId),
     ]);
-    return { ...detail, refundPending };
+    return { ...detail, refundPending, ...review };
   }
 
   @Get(':orderId/proof-of-payment')

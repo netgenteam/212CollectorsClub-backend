@@ -1,4 +1,5 @@
 import {
+  Body,
   Controller,
   Get,
   HttpCode,
@@ -74,6 +75,11 @@ export class ProofOfPaymentController {
       type: 'object',
       required: ['file'],
       properties: {
+        reference: {
+          type: 'string',
+          description:
+            'Payment reference. Required on orders created after Epic 23 (400 PAYMENT_REFERENCE_REQUIRED / PAYMENT_REFERENCE_INVALID with details.expected); optional on older orders. Pago Móvil: 4-20 digits; Binance Pay: 8-64 alphanumeric; on-chain: TX hash of the order network (EVM 0x+64 hex, TRC20 64 hex, SOL base58 64-90).',
+        },
         file: {
           type: 'string',
           format: 'binary',
@@ -101,7 +107,7 @@ export class ProofOfPaymentController {
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
     description:
-      "errorCode FILE_REQUIRED (no file sent) or UNSUPPORTED_FILE_TYPE (MIME type outside the allowlist) — this codebase's usual { statusCode, errorCode, message } shape. A malformed multipart request itself (e.g. more than one file) is instead rejected by @nestjs/platform-express's own multer integration before reaching this controller's code, in Nest's default { statusCode, message, error } shape (no errorCode) — see this route's own doc comment.",
+      "errorCode PAYMENT_REFERENCE_REQUIRED, PAYMENT_REFERENCE_INVALID (details.expected), FILE_REQUIRED (no file sent) or UNSUPPORTED_FILE_TYPE (MIME type outside the allowlist) — this codebase's usual { statusCode, errorCode, message } shape. A malformed multipart request itself (e.g. more than one file) is instead rejected by @nestjs/platform-express's own multer integration before reaching this controller's code, in Nest's default { statusCode, message, error } shape (no errorCode) — see this route's own doc comment.",
   })
   @ApiResponse({
     status: HttpStatus.UNAUTHORIZED,
@@ -111,7 +117,7 @@ export class ProofOfPaymentController {
   @ApiResponse({
     status: HttpStatus.CONFLICT,
     description:
-      'errorCode ORDER_NOT_AWAITING_PROOF — the Order already left pending_verification (confirmed/rejected/expired/cancelled).',
+      'errorCode ORDER_NOT_AWAITING_PROOF (the Order already left pending_verification) or PAYMENT_REFERENCE_DUPLICATE (the reference is already held by another active order; rejected/expired/cancelled orders release it).',
   })
   @ApiResponse({
     status: HttpStatus.PAYLOAD_TOO_LARGE,
@@ -121,11 +127,16 @@ export class ProofOfPaymentController {
   async upload(
     @Req() request: RequestWithOrder,
     @UploadedFile() file: Express.Multer.File | undefined,
+    @Body('reference') reference?: unknown,
   ): Promise<ProofOfPaymentStatusResponseDto> {
     if (!file) {
       throw fileRequiredException();
     }
-    return this.proofOfPaymentService.recordUpload(request.order, file);
+    return this.proofOfPaymentService.recordUpload(
+      request.order,
+      file,
+      reference,
+    );
   }
 
   @Get()

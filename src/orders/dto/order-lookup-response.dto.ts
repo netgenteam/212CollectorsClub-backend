@@ -1,3 +1,4 @@
+import type { PaymentInstructions } from '../../payment-methods/payment-instructions.js';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { FxRateSource } from '../../generated/prisma/enums.js';
 
@@ -175,9 +176,26 @@ export class OrderDetailResponseDto {
 
   @ApiProperty({
     example: 'pago_movil',
-    enum: ['pago_movil', 'stripe'],
+    enum: ['pago_movil', 'binance_pay', 'binance_onchain', 'stripe'],
   })
   paymentRail: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: 'object',
+    additionalProperties: true,
+    description:
+      'Story 23.4: payment instructions built from the frozen order snapshot, discriminated by `method` (pago_movil | binance_pay | binance_onchain). Null for stripe orders and orders created before Epic 23.',
+  })
+  paymentInstructions: PaymentInstructions | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: '00123456',
+    description:
+      'Story 23.4: payment reference of the latest proof of payment (null when none or none reported). Not the Pago Móvil `paymentInstructions.reference`, which is the order id.',
+  })
+  reference: string | null;
 
   @ApiProperty({ type: OrderFulfillmentDto })
   fulfillment: OrderFulfillmentDto;

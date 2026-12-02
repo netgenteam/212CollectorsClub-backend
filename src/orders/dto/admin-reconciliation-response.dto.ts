@@ -13,7 +13,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 export class ReconciliationBreakdownEntryDto {
   @ApiProperty({
     example: 'pago_movil',
-    enum: ['pago_movil', 'stripe'],
+    enum: ['pago_movil', 'binance_pay', 'binance_onchain', 'stripe'],
   })
   paymentRail: string;
 
@@ -36,7 +36,7 @@ export class ReconciliationBreakdownEntryDto {
     example: 14578.38,
     nullable: true,
     description:
-      'Sum of Order.totalVes across this group. Always null for paymentRail=stripe (AD-3 never populates VES for Stripe Orders).',
+      'Sum of Order.totalVes across this group. Null for paymentRail=stripe, binance_pay and binance_onchain (only Pago Móvil takes a VES amount).',
   })
   totalVes: number | null;
 }
@@ -46,7 +46,7 @@ export class ReconciliationBreakdownEntryDto {
 export class ReconciliationRailTotalDto {
   @ApiProperty({
     example: 'pago_movil',
-    enum: ['pago_movil', 'stripe'],
+    enum: ['pago_movil', 'binance_pay', 'binance_onchain', 'stripe'],
   })
   paymentRail: string;
 

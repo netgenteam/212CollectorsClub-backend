@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import { ApiException } from '../common/api-exception.js';
 import { OrderStatus } from '../generated/prisma/enums.js';
 import type { Order, ProofOfPayment } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import {
+  MANUAL_KEY_BY_SNAPSHOT_METHOD,
+  type PaymentSnapshot,
+} from '../payment-methods/payment-instructions.js';
+import { validateReference } from '../payment-methods/payment-catalog.js';
 import { PROOF_OF_PAYMENT_SUBDIR } from './upload-paths.constants.js';
 import {
   ProofOfPaymentDto,
@@ -19,6 +25,29 @@ function orderNotAwaitingProofException(
     'ORDER_NOT_AWAITING_PROOF',
     `This Order is in status "${currentStatus.toLowerCase()}" and can no longer accept a Proof-of-Payment upload — only an Order still "pending_verification" can.`,
   );
+}
+
+/** Orders in these statuses hold their payment reference (AD-116); rejected/expired/cancelled release it. */
+const REFERENCE_HOLDING_STATUSES: OrderStatus[] = [
+  OrderStatus.PAYMENT_PROCESSING,
+  OrderStatus.PENDING_VERIFICATION,
+  OrderStatus.PAID,
+  OrderStatus.FULFILLED,
+];
+
+class ReferenceDuplicateError extends Error {}
+
+function snapshotOf(order: Order): PaymentSnapshot | null {
+  const s = order.paymentSnapshot as Partial<PaymentSnapshot> | null;
+  if (
+    s &&
+    typeof s === 'object' &&
+    s.v === 1 &&
+    typeof s.method === 'string' &&
+    s.method in MANUAL_KEY_BY_SNAPSHOT_METHOD
+  )
+    return s as PaymentSnapshot;
+  return null;
 }
 
 @Injectable()
@@ -50,10 +79,62 @@ export class ProofOfPaymentService {
   async recordUpload(
     order: Order,
     file: Express.Multer.File,
+    reference?: unknown,
+  ): Promise<ProofOfPaymentStatusResponseDto> {
+    try {
+      return await this.record(order, file, reference);
+    } catch (err) {
+      // Any rejection removes the file multer already wrote; no row was created.
+      await unlink(file.path).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /**
+   * Story 23.4 (AD-116): status first, then the reference (required and validated per method/network
+   * on orders with a snapshot; optional on older orders), then the duplicate check under an advisory lock.
+   */
+  private async record(
+    order: Order,
+    file: Express.Multer.File,
+    reference: unknown,
   ): Promise<ProofOfPaymentStatusResponseDto> {
     if (order.status !== OrderStatus.PENDING_VERIFICATION) {
-      await unlink(file.path).catch(() => undefined);
       throw orderNotAwaitingProofException(order.status);
+    }
+
+    const snapshot = snapshotOf(order);
+    const blank =
+      reference === undefined ||
+      reference === null ||
+      (typeof reference === 'string' && reference.trim() === '');
+    let cleanRef: string | null = null;
+    let referenceKey: string | null = null;
+    if (blank) {
+      if (snapshot) {
+        throw new ApiException(
+          HttpStatus.BAD_REQUEST,
+          'PAYMENT_REFERENCE_REQUIRED',
+          'The payment reference is required in the "reference" field.',
+        );
+      }
+    } else {
+      const method = snapshot
+        ? MANUAL_KEY_BY_SNAPSHOT_METHOD[snapshot.method]
+        : 'PAGO_MOVIL';
+      const network = snapshot?.wallet?.network ?? null;
+      const value = typeof reference === 'string' ? reference.trim() : '';
+      const result = validateReference(method, network, value);
+      if (!result.ok) {
+        throw new ApiException(
+          HttpStatus.BAD_REQUEST,
+          'PAYMENT_REFERENCE_INVALID',
+          'The payment reference has an invalid format for this payment method.',
+          { expected: result.expected },
+        );
+      }
+      cleanRef = value;
+      referenceKey = result.key;
     }
 
     // Relative to `uploads/private/` (AD-12's DB convention — never an
@@ -62,14 +143,45 @@ export class ProofOfPaymentService {
     // chose; `file.originalname` (client input) is never read here either.
     const relativePath = join(PROOF_OF_PAYMENT_SUBDIR, file.filename);
 
-    const created = await this.prisma.proofOfPayment.create({
-      data: {
-        orderId: order.id,
-        filePath: relativePath,
-        mimeType: file.mimetype,
-        sizeBytes: file.size,
-      },
-    });
+    const data = {
+      orderId: order.id,
+      filePath: relativePath,
+      mimeType: file.mimetype,
+      sizeBytes: file.size,
+      reference: cleanRef,
+      referenceKey,
+    };
+    let created: ProofOfPayment;
+    if (referenceKey === null) {
+      created = await this.prisma.proofOfPayment.create({ data });
+    } else {
+      try {
+        created = await this.prisma.$transaction(async (tx) => {
+          await tx.$executeRaw(
+            Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${referenceKey}, 0))`,
+          );
+          const other = await tx.proofOfPayment.findFirst({
+            where: {
+              referenceKey,
+              orderId: { not: order.id },
+              order: { status: { in: REFERENCE_HOLDING_STATUSES } },
+            },
+            select: { id: true },
+          });
+          if (other) throw new ReferenceDuplicateError();
+          return tx.proofOfPayment.create({ data });
+        });
+      } catch (err) {
+        if (err instanceof ReferenceDuplicateError) {
+          throw new ApiException(
+            HttpStatus.CONFLICT,
+            'PAYMENT_REFERENCE_DUPLICATE',
+            'This payment reference has already been reported for another order.',
+          );
+        }
+        throw err;
+      }
+    }
 
     return {
       hasProofOfPayment: true,
@@ -97,6 +209,7 @@ export class ProofOfPaymentService {
       mimeType: row.mimeType,
       sizeBytes: row.sizeBytes,
       createdAt: row.createdAt.toISOString(),
+      reference: row.reference,
     };
   }
 }

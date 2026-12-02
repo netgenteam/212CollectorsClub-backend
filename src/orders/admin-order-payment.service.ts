@@ -399,6 +399,7 @@ export class AdminOrderPaymentService {
         totalUsd: true,
         totalVes: true,
         fxRateVesPerUsd: true,
+        paymentRail: true,
         proofOfPayments: {
           orderBy: { createdAt: 'desc' },
           take: 1,
@@ -415,6 +416,7 @@ export class AdminOrderPaymentService {
       after: payload({
         orderId,
         orderStatus: d.toStatus,
+        paymentRail: order.paymentRail.toLowerCase(),
         previousStatus: OrderStatus.PENDING_VERIFICATION,
         proofId: order.proofOfPayments[0]?.id ?? null,
         amountUsd: order.totalUsd,

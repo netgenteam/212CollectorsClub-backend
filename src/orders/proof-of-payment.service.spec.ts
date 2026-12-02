@@ -65,6 +65,7 @@ describe('ProofOfPaymentService', () => {
         mimeType: file.mimetype,
         sizeBytes: file.size,
         createdAt: new Date('2026-09-24T00:00:00.000Z'),
+        reference: null,
       };
       prisma.proofOfPayment.create.mockResolvedValue(createdRow);
 
@@ -76,6 +77,8 @@ describe('ProofOfPaymentService', () => {
           filePath: join(PROOF_OF_PAYMENT_SUBDIR, 'generated-uuid.png'),
           mimeType: 'image/png',
           sizeBytes: 12345,
+          reference: null,
+          referenceKey: null,
         },
       });
       // The client's path-traversal attempt (`../../etc/passwd` as
@@ -93,6 +96,7 @@ describe('ProofOfPaymentService', () => {
           mimeType: 'image/png',
           sizeBytes: 12345,
           createdAt: '2026-09-24T00:00:00.000Z',
+          reference: null,
         },
       });
     });

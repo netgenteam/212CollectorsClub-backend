@@ -392,6 +392,11 @@ describe(
           await request(server())
             .post(`/api/v1/orders/${o.orderId}/proof-of-payment`)
             .set('Authorization', auth)
+            // Story 23.4: orders with a snapshot require a (unique) payment reference.
+            .field(
+              'reference',
+              String(Date.now()) + o.orderId.slice(0, 4).replace(/\D/g, '7'),
+            )
             .attach('file', PNG, {
               filename: 'p.png',
               contentType: 'image/png',
