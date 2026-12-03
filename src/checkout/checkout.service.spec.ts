@@ -108,7 +108,10 @@ describe('CheckoutService', () => {
     createCheckoutSession: ReturnType<typeof vi.fn>;
     disabled?: boolean;
   };
-  let paymentMethods: { resolveForCheckout: ReturnType<typeof vi.fn> };
+  let paymentMethods: {
+    resolveForCheckout: ReturnType<typeof vi.fn>;
+    getStripeSwitch: ReturnType<typeof vi.fn>;
+  };
 
   beforeEach(async () => {
     tx = {
@@ -126,6 +129,9 @@ describe('CheckoutService', () => {
     };
     stripeClient = { createCheckoutSession: vi.fn() };
     paymentMethods = {
+      getStripeSwitch: vi
+        .fn()
+        .mockResolvedValue({ enabled: true, version: 2, updatedAt: null }),
       resolveForCheckout: vi.fn().mockResolvedValue({
         v: 1,
         method: 'pago_movil',
@@ -623,6 +629,27 @@ describe('CheckoutService', () => {
 
     it('stripe with STRIPE_ENABLED=false => 422 PAYMENT_METHOD_UNAVAILABLE (details.method=stripe), nothing created', async () => {
       stripeClient.disabled = true;
+      await expect(
+        service.checkout(
+          'cart-1',
+          buildPickupDto({ paymentRail: CheckoutPaymentRail.STRIPE }),
+        ),
+      ).rejects.toMatchObject({
+        status: 422,
+        response: {
+          errorCode: 'PAYMENT_METHOD_UNAVAILABLE',
+          details: { method: 'stripe' },
+        },
+      });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('stripe with the admin switch OFF => 422 PAYMENT_METHOD_UNAVAILABLE, nothing created', async () => {
+      paymentMethods.getStripeSwitch.mockResolvedValue({
+        enabled: false,
+        version: 1,
+        updatedAt: null,
+      });
       await expect(
         service.checkout(
           'cart-1',

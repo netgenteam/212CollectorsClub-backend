@@ -1777,3 +1777,15 @@ model PaymentMethodWallet {
   @@unique([asset, network])
   @@map("Payment_Method_Wallets")
 }
+
+/// Admin switch of the card rail (Stripe): singleton row id=1. The rail is offered in checkout only
+/// when `STRIPE_ENABLED` (env, master kill-switch) AND `stripeEnabled` are on. Seeded OFF.
+model CardPaymentSetting {
+  id               Int      @id @default(1)
+  stripeEnabled    Boolean  @default(false)
+  version          Int      @default(1)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+  updatedByAdminId String?  @db.Uuid
+
+  @@map("Card_Payment_Settings")
+}

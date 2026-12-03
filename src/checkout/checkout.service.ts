@@ -302,9 +302,11 @@ export class CheckoutService implements OnModuleInit {
 
     // Story 20.11 + 23.3 (A132): the Stripe rail was switched off on purpose (STRIPE_ENABLED=false):
     // a clear 422 before anything is created (no Order, no StockHold).
+    // Also 422 when an admin switched the card rail off in «Métodos de pago».
     if (
       dto.paymentRail === CheckoutPaymentRail.STRIPE &&
-      this.stripeClient.disabled === true
+      (this.stripeClient.disabled === true ||
+        !(await this.paymentMethods.getStripeSwitch()).enabled)
     ) {
       throw new ApiException(
         HttpStatus.UNPROCESSABLE_ENTITY,

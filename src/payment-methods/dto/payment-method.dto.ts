@@ -117,3 +117,33 @@ export function toAdminDto(r: PaymentMethodRecord): PaymentMethodAdminDto {
     updatedAt: r.updatedAt,
   };
 }
+
+/** Admin view of the card rail (Stripe) switch. */
+export class StripeSwitchAdminDto {
+  @ApiProperty({ enum: ['stripe'] }) method!: 'stripe';
+  @ApiProperty({ description: 'Admin switch (Card_Payment_Settings).' })
+  enabled!: boolean;
+  @ApiProperty({
+    description:
+      'False when the server runs with STRIPE_ENABLED=false: the rail stays hidden whatever `enabled` says.',
+  })
+  configured!: boolean;
+  @ApiProperty({ description: '`enabled && configured`: offered in checkout.' })
+  isAvailable!: boolean;
+  @ApiProperty() version!: number;
+  @ApiProperty({ nullable: true, type: Date }) updatedAt!: Date | null;
+}
+
+export class SaveStripeSwitchDto {
+  @ApiProperty({
+    description: 'Version read before editing (optimistic lock).',
+  })
+  @IsInt()
+  @Min(0)
+  @Max(2_147_483_647)
+  baseVersion!: number;
+
+  @ApiProperty()
+  @IsBoolean()
+  enabled!: boolean;
+}

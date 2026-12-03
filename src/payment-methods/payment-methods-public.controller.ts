@@ -58,7 +58,7 @@ export class PaymentMethodsPublicController {
   @ApiOperation({
     summary: 'Payment methods available for checkout',
     description:
-      'No authentication. Only methods that are enabled AND complete are listed, in the fixed order pago_movil, binance_pay, binance_onchain, stripe (stripe only when STRIPE_ENABLED). `options` (binance_onchain only) lists the active (asset, network) pairs by position. Never contains IDs, addresses, Pay IDs, phones or inactive wallets. Answers `{data: []}` when nothing is configured. The manual part is cached in memory for 30 s and invalidated on every configuration change; the response is `Cache-Control: no-store`.',
+      'No authentication. Only methods that are enabled AND complete are listed, in the fixed order pago_movil, binance_pay, binance_onchain, stripe (stripe only when STRIPE_ENABLED and the admin switch in «Métodos de pago» is on). `options` (binance_onchain only) lists the active (asset, network) pairs by position. Never contains IDs, addresses, Pay IDs, phones or inactive wallets. Answers `{data: []}` when nothing is configured. The manual part is cached in memory for 30 s and invalidated on every configuration change; the response is `Cache-Control: no-store`.',
   })
   @ApiOkResponse({
     type: PublicPaymentMethodsResponseDto,
@@ -82,7 +82,10 @@ export class PaymentMethodsPublicController {
     const data: PublicPaymentMethod[] = [
       ...(await this.methods.listPublicManual()),
     ];
-    if (this.stripeClient.disabled !== true)
+    if (
+      this.stripeClient.disabled !== true &&
+      (await this.methods.getStripeSwitch()).enabled
+    )
       data.push({ code: 'stripe', label: 'Tarjeta (Stripe)' });
     return { data };
   }

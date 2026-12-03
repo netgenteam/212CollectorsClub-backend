@@ -284,8 +284,8 @@ describe('Payment methods API contract document (e2e, Story 23.5 AC2)', () => {
       ),
     ].map((m) => [m[1].toLowerCase(), m[2].replace(/:(\w+)/g, '{$1}')]);
 
-    it('documents the 17 routes of the epic', () => {
-      expect(rows.length).toBe(17);
+    it('documents the 19 routes of the epic (+ card-rail switch)', () => {
+      expect(rows.length).toBe(19);
     });
 
     it('every documented route exists in /api/docs-json', () => {

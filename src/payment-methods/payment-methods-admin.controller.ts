@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   HttpStatus,
+  Inject,
   Param,
   Put,
   Req,
@@ -23,8 +24,13 @@ import {
   PaymentMethodAdminDto,
   PaymentMethodListDto,
   SavePaymentMethodDto,
+  SaveStripeSwitchDto,
+  StripeSwitchAdminDto,
   toAdminDto,
 } from './dto/payment-method.dto.js';
+import { STRIPE_CLIENT } from '../payments-stripe/stripe-client.interface.js';
+import type { StripeClient } from '../payments-stripe/stripe-client.interface.js';
+import type { StripeSwitchRecord } from './payment-methods.service.js';
 import { keyFromSlug, PAYMENT_METHOD_SLUGS } from './payment-method-slug.js';
 import {
   PaymentMethodsService,
@@ -50,7 +56,22 @@ const METHOD_PARAM = {
 @UseGuards(AdminAuthGuard)
 @Controller('admin/payment-methods')
 export class PaymentMethodsAdminController {
-  constructor(private readonly methods: PaymentMethodsService) {}
+  constructor(
+    private readonly methods: PaymentMethodsService,
+    @Inject(STRIPE_CLIENT) private readonly stripeClient: StripeClient,
+  ) {}
+
+  private stripeDto(r: StripeSwitchRecord): StripeSwitchAdminDto {
+    const configured = this.stripeClient.disabled !== true;
+    return {
+      method: 'stripe',
+      enabled: r.enabled,
+      configured,
+      isAvailable: r.enabled && configured,
+      version: r.version,
+      updatedAt: r.updatedAt,
+    };
+  }
 
   @Get()
   @ApiOperation({
@@ -63,6 +84,44 @@ export class PaymentMethodsAdminController {
   @ApiResponse(E401)
   async list(): Promise<PaymentMethodListDto> {
     return { data: (await this.methods.getAll()).map(toAdminDto) };
+  }
+
+  // Declared BEFORE `:method` so `stripe` is not taken as a manual method slug.
+  @Get('stripe')
+  @ApiOperation({
+    summary: 'Card rail (Stripe) switch',
+    description:
+      'Whether card payments (Stripe) are offered in checkout. Effective only when the server also runs with STRIPE_ENABLED (`configured`).',
+  })
+  @ApiOkResponse({ type: StripeSwitchAdminDto })
+  @ApiResponse(E401)
+  async getStripe(): Promise<StripeSwitchAdminDto> {
+    return this.stripeDto(await this.methods.getStripeSwitch());
+  }
+
+  @Put('stripe')
+  @ApiOperation({
+    summary: 'Turn the card rail (Stripe) on/off in checkout',
+    description:
+      'Optimistic `baseVersion`. Same value => 200 without writing. Emits PAYMENT_METHOD_ENABLED/DISABLED (entityId STRIPE).',
+  })
+  @ApiOkResponse({ type: StripeSwitchAdminDto })
+  @ApiResponse(E401)
+  @ApiResponse({
+    status: HttpStatus.CONFLICT,
+    description:
+      'errorCode PAYMENT_METHOD_VERSION_CONFLICT (details.currentVersion) | PAYMENT_METHOD_BUSY.',
+  })
+  async saveStripe(
+    @Body() dto: SaveStripeSwitchDto,
+    @Req() req: RequestWithAdminUser,
+  ): Promise<StripeSwitchAdminDto> {
+    return this.stripeDto(
+      await this.methods.saveStripeSwitch(
+        { enabled: dto.enabled, baseVersion: dto.baseVersion },
+        req.user.id,
+      ),
+    );
   }
 
   @Get(':method')

@@ -39,6 +39,8 @@ Reglas para el panel: un `PUT` idéntico al estado actual responde 200 sin escri
 | Ruta | Auth | Body / query | Respuesta |
 |---|---|---|---|
 | `GET /api/v1/admin/payment-methods` | admin | - | 200 `{data: PaymentMethodAdminDto[3]}` en orden fijo `pago-movil`, `binance-pay`, `binance-onchain` |
+| `GET /api/v1/admin/payment-methods/stripe` | admin | - | 200 `StripeSwitchAdminDto` `{method:"stripe", enabled, configured, isAvailable, version, updatedAt}` |
+| `PUT /api/v1/admin/payment-methods/stripe` | admin | `{baseVersion, enabled}` | 200 `StripeSwitchAdminDto`; mismo valor ⇒ 200 sin escribir; 409 `PAYMENT_METHOD_VERSION_CONFLICT`/`PAYMENT_METHOD_BUSY` |
 | `GET /api/v1/admin/payment-methods/:method` | admin | `:method` ∈ `pago-movil\|binance-pay\|binance-onchain` | 200 `PaymentMethodAdminDto`; otro slug ⇒ 404 |
 | `PUT /api/v1/admin/payment-methods/:method` | admin | `{baseVersion, enabled, data, wallets?}` | 200 `PaymentMethodAdminDto` |
 | `POST /api/v1/admin/payment-methods/binance-pay/qr` | admin | multipart, campo `file` (jpg/png/webp/avif) | 201 `{url, width, height, bytes}` |
@@ -229,7 +231,7 @@ Reglas de `data` por método (los obligatorios alimentan `missing[]`):
 
 ### 2.4 Endpoint público `GET /checkout/payment-methods`
 
-Sin autenticación, `Cache-Control: no-store`. Lista **solo** los métodos activados y completos, en el orden fijo `pago_movil`, `binance_pay`, `binance_onchain`, `stripe` (Stripe solo con `STRIPE_ENABLED` distinto de `false`). `options` (solo `binance_onchain`) trae los pares (activo, red) **activos**, en el orden configurado: ese par es el que el checkout debe enviar como `paymentAsset`/`paymentNetwork`. Nunca expone ids, direcciones, Pay ID, teléfonos ni billeteras inactivas. Con nada configurado y Stripe apagado: `{"data":[]}`. La parte manual se cachea 30 s en memoria y se invalida en cada cambio de configuración.
+Sin autenticación, `Cache-Control: no-store`. Lista **solo** los métodos activados y completos, en el orden fijo `pago_movil`, `binance_pay`, `binance_onchain`, `stripe` (Stripe solo con `STRIPE_ENABLED` distinto de `false` **y** el switch admin de tarjeta encendido: `PUT /admin/payment-methods/stripe`, sembrado apagado). `options` (solo `binance_onchain`) trae los pares (activo, red) **activos**, en el orden configurado: ese par es el que el checkout debe enviar como `paymentAsset`/`paymentNetwork`. Nunca expone ids, direcciones, Pay ID, teléfonos ni billeteras inactivas. Con nada configurado y Stripe apagado: `{"data":[]}`. La parte manual se cachea 30 s en memoria y se invalida en cada cambio de configuración.
 
 <!-- example: public-all -->
 ```json
@@ -471,6 +473,10 @@ Al crear la orden se congela en `Orders.paymentSnapshot` lo que el comprador vio
 ## 7. Cambio: Stripe apagado ya no es 503
 
 Con `STRIPE_ENABLED=false`, `POST /checkout` con `paymentRail=stripe` responde ahora **`422 PAYMENT_METHOD_UNAVAILABLE`** (`details.method: "stripe"`), antes de crear nada. Antes del Epic 23 era `503 STRIPE_DISABLED`. El 503 sigue existiendo solo como defensa interna del cliente Stripe apagado; el frontend debe tratar el 422 con el mismo mensaje «método no disponible» que cualquier otro riel, y **no mostrar la tarjeta** mientras `GET /checkout/payment-methods` no incluya `stripe`.
+
+### 7.1 Switch admin de pago con tarjeta (Stripe)
+
+En «Métodos de pago» el admin enciende/apaga Stripe en el checkout (`GET`/`PUT /admin/payment-methods/stripe`, fila única `Card_Payment_Settings`, migración `20261203100000_add_card_payment_setting`, **sembrada apagada**). Stripe se ofrece solo si `configured` (`STRIPE_ENABLED` distinto de `false`) **y** `enabled`. Apagado: no aparece en `GET /checkout/payment-methods` y `POST /checkout` con `paymentRail=stripe` responde `422 PAYMENT_METHOD_UNAVAILABLE`. El webhook sigue aceptando eventos para no dejar colgados pagos ya iniciados. Auditoría: `PAYMENT_METHOD_ENABLED`/`DISABLED` con `entityId: "STRIPE"`.
 
 ## 8. Observaciones operativas para el frontend
 

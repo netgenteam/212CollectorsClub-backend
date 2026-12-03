@@ -184,7 +184,8 @@ describe('Admin payment methods (e2e, Story 23.2)', () => {
         version: 1,
         missing: expect.arrayContaining(['phone']) as string[],
       });
-      for (const s of ['stripe', 'PAGO_MOVIL', '__proto__']) {
+      // `stripe` is its own route (card-rail switch, test/stripe-switch.e2e-spec.ts).
+      for (const s of ['paypal', 'PAGO_MOVIL', '__proto__']) {
         const e = await get(`/${s}`).expect(404);
         expect((e.body as Body).errorCode).toBe('PAYMENT_METHOD_NOT_FOUND');
         await put(s, { baseVersion: 1, enabled: false, data: {} }).expect(404);

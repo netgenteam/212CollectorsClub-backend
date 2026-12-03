@@ -98,6 +98,13 @@ export interface SavePaymentMethodInput {
   wallets?: PaymentWalletInput[];
 }
 
+/** Admin switch of the card rail (Stripe), singleton `Card_Payment_Settings` row id=1. */
+export interface StripeSwitchRecord {
+  enabled: boolean;
+  version: number;
+  updatedAt: Date | null;
+}
+
 export interface SavePaymentMethodResult {
   record: PaymentMethodRecord;
   /** False when nothing changed: no write, `version` not bumped. */
@@ -337,6 +344,116 @@ export class PaymentMethodsService {
     }
     this.cache.set(list, Date.now(), generation);
     return list;
+  }
+
+  /** The card-rail admin switch. A missing row reads as OFF (Stripe hidden). */
+  async getStripeSwitch(tx?: Tx): Promise<StripeSwitchRecord> {
+    const row = await (tx ?? this.prisma).cardPaymentSetting.findUnique({
+      where: { id: 1 },
+    });
+    return row
+      ? {
+          enabled: row.stripeEnabled,
+          version: row.version,
+          updatedAt: row.updatedAt,
+        }
+      : { enabled: false, version: 0, updatedAt: null };
+  }
+
+  /**
+   * Turns the card rail (Stripe) on/off for checkout. Optimistic `baseVersion` under a row lock;
+   * identical value => no write, no version bump, no audit event. Emits PAYMENT_METHOD_ENABLED /
+   * DISABLED with entityId STRIPE. Clears the public cache after an effective commit.
+   */
+  async saveStripeSwitch(
+    input: { enabled: boolean; baseVersion: number },
+    adminId: string | null,
+  ): Promise<StripeSwitchRecord> {
+    try {
+      const result = await this.audit.transaction(
+        async (tx, auditLog) => {
+          const budget = new LockBudget(tx, PAYMENT_METHOD_LOCK_BUDGET_MS);
+          await budget.arm();
+          const rows = await tx.$queryRaw<
+            { stripeEnabled: boolean; version: number; updatedAt: Date }[]
+          >`SELECT "stripeEnabled", "version", "updatedAt"
+            FROM "Card_Payment_Settings" WHERE "id" = 1 FOR UPDATE`;
+          await budget.release();
+          const cur = rows[0] ?? {
+            stripeEnabled: false,
+            version: 0,
+            updatedAt: null,
+          };
+          if (cur.version !== input.baseVersion)
+            throw err(
+              HttpStatus.CONFLICT,
+              'PAYMENT_METHOD_VERSION_CONFLICT',
+              'The payment method was modified by someone else; reload and retry.',
+              { currentVersion: cur.version },
+            );
+          if (cur.stripeEnabled === input.enabled)
+            return {
+              changed: false,
+              record: {
+                enabled: cur.stripeEnabled,
+                version: cur.version,
+                updatedAt: cur.updatedAt,
+              },
+            };
+          const row = await tx.cardPaymentSetting.upsert({
+            where: { id: 1 },
+            create: {
+              id: 1,
+              stripeEnabled: input.enabled,
+              version: 1,
+              updatedByAdminId: adminId,
+            },
+            update: {
+              stripeEnabled: input.enabled,
+              version: { increment: 1 },
+              updatedByAdminId: adminId,
+            },
+          });
+          auditLog.add({
+            ...adminActor(adminId ? { id: adminId } : null),
+            action: input.enabled
+              ? 'PAYMENT_METHOD_ENABLED'
+              : 'PAYMENT_METHOD_DISABLED',
+            entityType: 'PaymentMethod',
+            entityId: 'STRIPE',
+            after: payload({
+              method: 'STRIPE',
+              fieldsChanged: [],
+              walletsAdded: 0,
+              walletsRemoved: 0,
+              walletsChanged: 0,
+            }),
+          });
+          return {
+            changed: true,
+            record: {
+              enabled: row.stripeEnabled,
+              version: row.version,
+              updatedAt: row.updatedAt,
+            },
+          };
+        },
+        {
+          ...lockedTxOptions(PAYMENT_METHOD_LOCK_BUDGET_MS),
+          onTimeout: 'rethrow',
+        },
+      );
+      if (result.changed) this.cache.clear();
+      return result.record;
+    } catch (e) {
+      if (isLockWaitExpired(e))
+        throw err(
+          HttpStatus.CONFLICT,
+          'PAYMENT_METHOD_BUSY',
+          'The payment method is being modified by another request; retry shortly.',
+        );
+      throw e;
+    }
   }
 
   private async apply(
