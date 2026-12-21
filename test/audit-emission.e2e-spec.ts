@@ -922,13 +922,13 @@ describe('Audit event emission (e2e, Story 20.5)', { timeout: 60_000 }, () => {
         (await prisma.product.findUniqueOrThrow({ where: { id } })).isActive,
       ).toBe(true);
 
-      // delete of a product nobody referenced: a real DELETE, one event with what it was
+      // Trash retains both the product and its prior inventory in the audit event.
       const s3 = await head();
       const del = await request(server())
         .delete(`${BASE}/admin/products/${id}`)
         .set(auth())
         .expect(200);
-      expect(del.body).toMatchObject({ id, hardDeleted: true });
+      expect(del.body).toMatchObject({ id, hardDeleted: false, trashed: true });
       const d = await eventsAfter(s3, 'PRODUCT_DELETED');
       expect(d).toHaveLength(1);
       expect(d[0]).toMatchObject({
@@ -940,10 +940,14 @@ describe('Audit event emission (e2e, Story 20.5)', { timeout: 60_000 }, () => {
           isActive: true,
           fromMasterCard: false,
         },
-        after: null,
+        after: {
+          isActive: false,
+          archivedAt: null,
+          deletedAt: expect.any(String) as unknown,
+        },
       });
 
-      // a product with history cannot be deleted: it is deactivated (and THAT is the event)
+      // Sold products use the same recoverable deletion.
       const kept = await mkProduct({ stock: 5 });
       await checkout(kept);
       const s4 = await head();
@@ -952,13 +956,12 @@ describe('Audit event emission (e2e, Story 20.5)', { timeout: 60_000 }, () => {
         .set(auth())
         .expect(200);
       expect(soft.body).toMatchObject({ id: kept, hardDeleted: false });
-      expect(await eventsAfter(s4, 'PRODUCT_DELETED')).toEqual([]);
-      const fb = await eventsAfter(s4, 'PRODUCT_ACTIVE_CHANGED');
-      expect(fb).toHaveLength(1);
-      expect(fb[0]).toMatchObject({
-        entityId: kept,
-        before: { isActive: true },
-        after: { isActive: false, via: 'DELETE_FALLBACK' },
+      expect(await eventsAfter(s4, 'PRODUCT_DELETED')).toHaveLength(1);
+      expect(
+        await prisma.product.findUniqueOrThrow({ where: { id: kept } }),
+      ).toMatchObject({
+        isActive: false,
+        deletedAt: expect.any(Date) as unknown,
       });
       // fail-closed delete: the audit write fails => 503 and the row is still there
       const other = await mkProduct({ stock: 1 });
@@ -966,7 +969,11 @@ describe('Audit event emission (e2e, Story 20.5)', { timeout: 60_000 }, () => {
         request(server()).delete(`${BASE}/admin/products/${other}`).set(auth()),
       );
       expect(refused.status).toBe(503);
-      expect(await prisma.product.count({ where: { id: other } })).toBe(1);
+      expect(
+        await prisma.product.count({
+          where: { id: other, deletedAt: null, isActive: true },
+        }),
+      ).toBe(1);
     });
 
     it('shipping agency create / edit / delete emit SHIPPING_AGENCY_CHANGED; a no-op edit does not', async () => {

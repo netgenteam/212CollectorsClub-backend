@@ -837,6 +837,38 @@ async function main(): Promise<void> {
     });
   }
 
+  // AD-120: these are editable options, not enum-derived product tags.
+  const options = [
+    ['FRANCHISE', 'franchise-riftbound', 'Riftbound', 7],
+    ['SEALED_FORMAT', 'format-elite-trainer-box', 'Elite Trainer Box', 5],
+    ['SEALED_FORMAT', 'format-booster-bundle', 'Booster Bundle', 6],
+    ['SEALED_FORMAT', 'format-special-collection', 'Colección especial', 7],
+    ['SEALED_FORMAT', 'format-loose-pack', 'Sobres sueltos', 8],
+  ] as const;
+  for (const [dimension, slug, name, sortOrder] of options) {
+    const parent = STANDARD_ROOTS[dimension];
+    const sibling = await prisma.category.findFirst({
+      where: {
+        parent: { slug: parent.slug },
+        name: { equals: name, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    if (sibling) continue;
+    await prisma.category.upsert({
+      where: { slug },
+      create: {
+        name,
+        slug,
+        type: 'SUBCATEGORY',
+        dimension,
+        sortOrder,
+        parent: { connect: { slug: parent.slug } },
+      },
+      update: {},
+    });
+  }
+
   console.log(`Seeding ${products.length} products (with their images)...`);
   for (const product of products) {
     const categoryId = categoryIdBySlug.get(product.categorySlug);

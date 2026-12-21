@@ -49,6 +49,115 @@ interface ProductSearchRow {
   slug: string;
   isPreorder: boolean;
   releaseDate: Date | null;
+  category: ProductListItemDto['category'];
+  categories: ProductTagDto[];
+  gradingCompany: string | null;
+  gradeValue: string | null;
+  certNumber: string | null;
+}
+
+// Keep one definition of membership for filters, counts, search and display.
+// A category can be assigned as the primary category or as an extra tag.
+// A broad format is a fallback only while there is no active specific format.
+const CATALOG_CATEGORIES = Prisma.sql`
+  WITH RECURSIVE active_tree(id, root_dimension) AS (
+    SELECT id, CASE slug
+      WHEN 'franquicia-tcg' THEN 'FRANCHISE'::"CategoryDimension"
+      WHEN 'formato-sellado' THEN 'SEALED_FORMAT'::"CategoryDimension"
+      WHEN 'idioma-edicion' THEN 'EDITION_LANGUAGE'::"CategoryDimension"
+    END
+    FROM "Categories" WHERE "parentId" IS NULL AND "isActive"
+    UNION
+    SELECT ch.id, t.root_dimension FROM "Categories" ch
+    JOIN active_tree t ON ch."parentId" = t.id
+    WHERE ch."isActive"
+  ), formats AS (
+    SELECT c.id, c.slug IN ('format-booster-pack', 'format-booster-box',
+           'format-starter-deck', 'format-collector-tin', 'format-accessory') AS generic
+    FROM "Categories" c JOIN active_tree t ON t.id = c.id
+    WHERE c.type = 'SUBCATEGORY'
+      AND COALESCE(t.root_dimension, c.dimension) = 'SEALED_FORMAT'
+  ), assigned AS NOT MATERIALIZED (
+    SELECT "productId", "categoryId", false AS primary_only FROM "Product_Categories"
+    UNION ALL
+    SELECT p.id, p."categoryId", true FROM "Products" p
+    WHERE NOT EXISTS (
+      SELECT 1 FROM "Product_Categories" pc
+      WHERE pc."productId" = p.id AND pc."categoryId" = p."categoryId"
+    )
+  ), effective_categories AS NOT MATERIALIZED (
+    SELECT a.* FROM assigned a
+    WHERE a."categoryId" NOT IN (SELECT id FROM formats WHERE generic)
+       OR NOT EXISTS (
+         SELECT 1 FROM assigned other JOIN formats f ON f.id = other."categoryId"
+         WHERE other."productId" = a."productId" AND NOT f.generic
+       )
+  )`;
+
+const PRODUCT_ROWS = Prisma.sql`
+  ${CATALOG_CATEGORIES}
+  SELECT id, name, slug, "isPreorder", "releaseDate", "priceUsd", stock, "heldQty",
+         franchise, "productType", "editionLanguage", rarity,
+         "gradingCompany", "gradeValue", "certNumber",
+         (SELECT jsonb_build_object('id', c.id, 'name', c.name, 'slug', c.slug)
+          FROM "Categories" c WHERE c.id = "Products"."categoryId") AS category,
+         COALESCE((
+           SELECT jsonb_agg(jsonb_build_object('id', c.id, 'name', c.name, 'slug', c.slug,
+                       'dimension', COALESCE(t.root_dimension, c.dimension)) ORDER BY c."sortOrder", c.name, c.id)
+           FROM effective_categories pc
+           JOIN "Categories" c ON c.id = pc."categoryId"
+           JOIN active_tree t ON t.id = c.id
+           WHERE pc."productId" = "Products".id
+             AND (NOT pc.primary_only OR (c.type = 'SUBCATEGORY' AND
+                  COALESCE(t.root_dimension, c.dimension) IN ('FRANCHISE', 'SEALED_FORMAT', 'EDITION_LANGUAGE')))
+         ), '[]'::jsonb) AS categories
+  FROM "Products"`;
+
+function gradingOf(
+  product: Pick<
+    ProductSearchRow,
+    'gradingCompany' | 'gradeValue' | 'certNumber'
+  >,
+) {
+  return product.gradingCompany
+    ? {
+        company: product.gradingCompany as GradingCompany,
+        grade: product.gradeValue,
+        certNumber: product.certNumber,
+      }
+    : null;
+}
+
+// Only these fixed expressions are interpreted as Postgres regular expressions.
+// Additional user words are matched literally, including punctuation.
+const FORMAT_ALIASES = new Map([
+  ['etb', 'elite trainer box'],
+  ['upc', 'ultra premium collection'],
+  ['bb', 'booster bundle'],
+  ['bbox', 'booster box'],
+]);
+
+function searchCondition(search: string): Prisma.Sql {
+  const original = Prisma.sql`(name % ${search} OR description % ${search})`;
+  const terms = search.toLowerCase().split(/\s+/);
+  if (!terms.some((term) => FORMAT_ALIASES.has(term))) return original;
+
+  const words = terms.map((term) => {
+    const alias = FORMAT_ALIASES.get(term);
+    if (!alias) {
+      return Prisma.sql`(strpos(lower(name), ${term}) > 0 OR strpos(lower(description), ${term}) > 0)`;
+    }
+    const pattern = `\\m(${term}|${alias.replaceAll(' ', '[-[:space:]]+')})\\M`;
+    return Prisma.sql`(name ~* ${pattern} OR description ~* ${pattern} OR EXISTS (
+      SELECT 1 FROM "Categories" c JOIN active_tree t ON t.id = c.id
+      WHERE c.name ~* ${pattern}
+        AND EXISTS (
+          SELECT 1 FROM effective_categories pc
+          WHERE pc."productId" = "Products".id AND pc."categoryId" = c.id
+        )
+    ))`;
+  });
+  return Prisma.sql`(${original} OR (${Prisma.join(words, ' AND ')}))`;
 }
 
 interface CountRow {
@@ -142,22 +251,17 @@ export class CatalogService {
           inStockCount: number;
         }[]
       >`
-        WITH RECURSIVE active_tree(id) AS (
-          SELECT id FROM "Categories" WHERE "parentId" IS NULL AND "isActive"
-          UNION
-          SELECT ch.id FROM "Categories" ch
-          JOIN active_tree t ON ch."parentId" = t.id
-          WHERE ch."isActive"
-        )
-        SELECT c.id, c.name, c.slug, c."dimension"::text AS dimension,
+        ${CATALOG_CATEGORIES}
+        SELECT c.id, c.name, c.slug, COALESCE(t.root_dimension, c.dimension)::text AS dimension,
                c."isActive",
                COUNT(DISTINCT p.id) FILTER (WHERE p.stock - p."heldQty" > 0)::int AS "inStockCount"
         FROM "Categories" c
         JOIN active_tree t ON t.id = c.id
-        LEFT JOIN "Product_Categories" pc ON pc."categoryId" = c.id
+        LEFT JOIN effective_categories pc ON pc."categoryId" = c.id
         LEFT JOIN "Products" p ON p.id = pc."productId" AND p."isActive" = true ${macroJoin}
-        WHERE c."dimension" IN ('FRANCHISE'::"CategoryDimension", 'SEALED_FORMAT'::"CategoryDimension")
-        GROUP BY c.id, c.name, c.slug, c."dimension", c."isActive", c."sortOrder"
+        WHERE c.type = 'SUBCATEGORY'
+          AND COALESCE(t.root_dimension, c.dimension) IN ('FRANCHISE', 'SEALED_FORMAT')
+        GROUP BY c.id, t.root_dimension
         ORDER BY c."sortOrder" ASC, c.name ASC, c.id ASC`,
       this.prisma.$queryRaw<
         {
@@ -184,7 +288,7 @@ export class CatalogService {
           inStockCount: number;
         }[]
       >`
-        WITH RECURSIVE shown AS (
+        ${CATALOG_CATEGORIES}, shown AS (
           SELECT r.id, r.name, r.slug, r."sortOrder", NULL::uuid AS "parentId"
           FROM "Categories" r
           WHERE r."type" = 'ROOT'::"CategoryType" AND r."isActive"
@@ -202,13 +306,9 @@ export class CatalogService {
           UNION
           SELECT cl.anc, c.id FROM "Categories" c JOIN closure cl ON c."parentId" = cl.id
         ), pairs AS (
-          SELECT p.id AS pid, p."categoryId" AS cid
+          SELECT p.id AS pid, pc."categoryId" AS cid
           FROM "Products" p
-          WHERE p."isActive" AND p.stock - p."heldQty" > 0 ${macroJoin}
-          UNION
-          SELECT p.id, pc."categoryId"
-          FROM "Products" p
-          JOIN "Product_Categories" pc ON pc."productId" = p.id
+          JOIN effective_categories pc ON pc."productId" = p.id
           WHERE p."isActive" AND p.stock - p."heldQty" > 0 ${macroJoin}
         )
         SELECT s.id, s.name, s.slug, s."sortOrder", s."parentId",
@@ -310,9 +410,7 @@ export class CatalogService {
     // query param is present.
     const conditions: Prisma.Sql[] = [Prisma.sql`"isActive" = true`];
     if (search) {
-      conditions.push(
-        Prisma.sql`(name % ${search} OR description % ${search})`,
-      );
+      conditions.push(searchCondition(search));
     }
     // Story 13.6 (AD-36): OR inside a parameter via bound arrays, AND between.
     if (query.franchise) {
@@ -360,7 +458,7 @@ export class CatalogService {
         SELECT c.id FROM "Categories" c JOIN tree t ON c."parentId" = t.id
       ) SELECT id FROM tree`;
       conditions.push(
-        Prisma.sql`("Products"."categoryId" IN (${tree}) OR EXISTS (SELECT 1 FROM "Product_Categories" pc WHERE pc."productId" = "Products".id AND pc."categoryId" IN (${tree})))`,
+        Prisma.sql`EXISTS (SELECT 1 FROM effective_categories pc WHERE pc."productId" = "Products".id AND pc."categoryId" IN (${tree}))`,
       );
     }
     const whereSql =
@@ -371,21 +469,20 @@ export class CatalogService {
     // Relevance-ranked when searching (closest trigram match first, tied
     // rows broken alphabetically); otherwise plain alphabetical.
     const orderBySql = search
-      ? Prisma.sql`ORDER BY GREATEST(similarity(name, ${search}), similarity(description, ${search})) DESC, name ASC`
-      : Prisma.sql`ORDER BY name ASC`;
+      ? Prisma.sql`ORDER BY GREATEST(similarity(name, ${search}), similarity(description, ${search})) DESC, name ASC, id ASC`
+      : Prisma.sql`ORDER BY name ASC, id ASC`;
 
     const [rows, countRows] = await Promise.all([
       this.prisma.$queryRaw<ProductSearchRow[]>(
         Prisma.sql`
-          SELECT id, name, slug, "isPreorder", "releaseDate", "priceUsd", stock, "heldQty", franchise, "productType", "editionLanguage", rarity
-          FROM "Products"
+          ${PRODUCT_ROWS}
           ${whereSql}
           ${orderBySql}
           LIMIT ${limit} OFFSET ${offset}
         `,
       ),
       this.prisma.$queryRaw<CountRow[]>(
-        Prisma.sql`SELECT COUNT(*)::bigint AS count FROM "Products" ${whereSql}`,
+        Prisma.sql`${CATALOG_CATEGORIES} SELECT COUNT(*)::bigint AS count FROM "Products" ${whereSql}`,
       ),
     ]);
 
@@ -429,8 +526,7 @@ export class CatalogService {
 
     const rows = await this.prisma.$queryRaw<ProductSearchRow[]>(
       Prisma.sql`
-        SELECT id, name, slug, "isPreorder", "releaseDate", "priceUsd", stock, "heldQty", franchise, "productType", "editionLanguage", rarity
-        FROM "Products"
+        ${PRODUCT_ROWS}
         WHERE "isActive" = true
           AND id <> ${id}::uuid
           AND (${strongMatch} OR "categoryId" = ${base.categoryId}::uuid)
@@ -455,8 +551,7 @@ export class CatalogService {
     }
     const rows = await this.prisma.$queryRaw<ProductSearchRow[]>(
       Prisma.sql`
-        SELECT id, name, slug, "isPreorder", "releaseDate", "priceUsd", stock, "heldQty", franchise, "productType", "editionLanguage", rarity
-        FROM "Products"
+        ${PRODUCT_ROWS}
         WHERE "isActive" = true AND id = ANY(${ids}::uuid[])
       `,
     );
@@ -515,6 +610,11 @@ export class CatalogService {
         productType: row.productType,
         editionLanguage: row.editionLanguage,
         rarity: row.rarity,
+        category:
+          row.categories?.find((tag) => tag.id === row.category.id) ??
+          row.category,
+        categories: row.categories,
+        grading: gradingOf(row),
         primaryImage: primaryImageByProductId.get(row.id) ?? null,
       };
     });
@@ -572,18 +672,14 @@ export class CatalogService {
       productType: product.productType,
       editionLanguage: product.editionLanguage,
       rarity: product.rarity,
-      category: product.category,
+      category:
+        categories?.find((tag) => tag.id === product.category.id) ??
+        product.category,
       categories,
       images: product.images,
       isPreorder: product.isPreorder,
       releaseDate: product.releaseDate?.toISOString() ?? null,
-      grading: product.gradingCompany
-        ? {
-            company: product.gradingCompany as GradingCompany,
-            grade: product.gradeValue,
-            certNumber: product.certNumber,
-          }
-        : null,
+      grading: gradingOf(product),
       marketReferences: buildMarketReferences(
         product,
         product.marketReferences,
@@ -597,18 +693,14 @@ export class CatalogService {
    */
   private async listActiveTags(productId: string): Promise<ProductTagDto[]> {
     return this.prisma.$queryRaw<ProductTagDto[]>`
-      WITH RECURSIVE active_tree(id) AS (
-        SELECT id FROM "Categories" WHERE "parentId" IS NULL AND "isActive"
-        UNION
-        SELECT ch.id FROM "Categories" ch
-        JOIN active_tree t ON ch."parentId" = t.id
-        WHERE ch."isActive"
-      )
-      SELECT c.id, c.name, c.slug, c."dimension"
-      FROM "Product_Categories" pc
+      ${CATALOG_CATEGORIES}
+      SELECT c.id, c.name, c.slug, COALESCE(t.root_dimension, c.dimension) AS dimension
+      FROM effective_categories pc
       JOIN "Categories" c ON c.id = pc."categoryId"
       JOIN active_tree t ON t.id = c.id
       WHERE pc."productId" = ${productId}::uuid
+        AND (NOT pc.primary_only OR (c.type = 'SUBCATEGORY' AND
+             COALESCE(t.root_dimension, c.dimension) IN ('FRANCHISE', 'SEALED_FORMAT', 'EDITION_LANGUAGE')))
       ORDER BY c."sortOrder" ASC, c.name ASC, c.id ASC`;
   }
 }

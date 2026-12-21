@@ -96,6 +96,8 @@ describe('CheckoutService (story 20.4: buyer ID, expected account, account lock)
       customerAddress: { findFirst: vi.fn() },
       fxRateSetting: { findUnique: vi.fn() },
       order: { create: vi.fn() },
+      productImage: { findMany: vi.fn().mockResolvedValue([]) },
+      orderLine: { createMany: vi.fn() },
       stockHold: { create: vi.fn() },
       orderStatusHistory: { create: vi.fn() },
       $executeRaw: vi.fn().mockResolvedValue(1),

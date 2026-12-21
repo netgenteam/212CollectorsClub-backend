@@ -101,7 +101,7 @@ export class ListProductsQueryDto {
   @ApiPropertyOptional({
     example: 'Charizard',
     description:
-      'Free-text search over Product name/description, backed by a Postgres pg_trgm GIN index (AD-10).',
+      'Search name and description with pg_trgm. Whole-word aliases etb, upc, bb and bbox also match expanded names and active categories.',
   })
   @IsOptional()
   @IsString()

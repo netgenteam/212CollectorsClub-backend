@@ -90,6 +90,8 @@ describe('AUDIT_ACTIONS (FR-139)', () => {
       'CUSTOMER_EMAIL_VERIFIED_BY_ADMIN',
       'REFUND_PENDING_RECORDED',
       'PRODUCT_CREATED',
+      'PRODUCT_ARCHIVED',
+      'PRODUCT_RESTORED',
       'PRODUCT_DELETED',
       'PRODUCT_ACTIVE_CHANGED',
       'DATA_IMPORT_RUN',
@@ -137,7 +139,7 @@ describe('AUDIT_ACTIONS (FR-139)', () => {
     ];
     expect(Object.keys(AUDIT_ACTIONS).sort()).toEqual([...expected].sort());
     for (const [name, v] of Object.entries(AUDIT_ACTIONS)) {
-      expect(v.emittedBy).toMatch(/^2[0-3]\.\d+$/);
+      expect(v.emittedBy).toMatch(/^2[0-4]\.\d+$/);
       expect(name).toMatch(/^[A-Z0-9_]+$/);
       expect(name.length).toBeLessThanOrEqual(64);
     }

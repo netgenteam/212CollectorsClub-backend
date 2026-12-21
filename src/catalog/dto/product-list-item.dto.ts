@@ -1,3 +1,5 @@
+import { GradingDto, ProductDetailCategoryDto } from './product-detail.dto.js';
+import { ProductTagDto } from './product-tag.dto.js';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   Franchise,
@@ -91,6 +93,15 @@ export class ProductListItemDto {
 
   @ApiProperty({ enum: Rarity, enumName: 'Rarity' })
   rarity: Rarity;
+
+  @ApiProperty({ type: ProductDetailCategoryDto })
+  category: ProductDetailCategoryDto;
+
+  @ApiProperty({ type: ProductTagDto, isArray: true })
+  categories: ProductTagDto[];
+
+  @ApiProperty({ type: GradingDto, nullable: true })
+  grading: GradingDto | null;
 
   @ApiPropertyOptional({
     type: ProductPrimaryImageDto,

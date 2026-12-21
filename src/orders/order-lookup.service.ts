@@ -203,6 +203,7 @@ export class OrderLookupService {
     const lines: OrderLookupLineDto[] = order.lines.map((line) => ({
       productId: line.productId,
       productName: line.productName,
+      productImageUrl: line.productImageUrl,
       unitPriceUsd: Number(line.unitPriceUsd),
       quantity: line.quantity,
       lineTotalUsd: Number(line.lineTotalUsd),

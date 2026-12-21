@@ -95,6 +95,8 @@ describe('CheckoutService', () => {
     };
     fxRateSetting: { findUnique: ReturnType<typeof vi.fn> };
     order: { create: ReturnType<typeof vi.fn> };
+    productImage: { findMany: ReturnType<typeof vi.fn> };
+    orderLine: { createMany: ReturnType<typeof vi.fn> };
     product: { findUniqueOrThrow: ReturnType<typeof vi.fn> };
     stockHold: { create: ReturnType<typeof vi.fn> };
     orderStatusHistory: { create: ReturnType<typeof vi.fn> };
@@ -118,6 +120,8 @@ describe('CheckoutService', () => {
       cart: { findFirst: vi.fn(), delete: vi.fn() },
       fxRateSetting: { findUnique: vi.fn() },
       order: { create: vi.fn() },
+      productImage: { findMany: vi.fn().mockResolvedValue([]) },
+      orderLine: { createMany: vi.fn() },
       product: { findUniqueOrThrow: vi.fn() },
       stockHold: { create: vi.fn() },
       orderStatusHistory: { create: vi.fn() },
@@ -280,6 +284,7 @@ describe('CheckoutService', () => {
       tx.product.findUniqueOrThrow.mockResolvedValue({
         name: 'Charizard VMAX',
         stock: 5,
+        isActive: true,
         heldQty: 5, // fully consumed by the winning concurrent checkout
       });
 
@@ -305,6 +310,31 @@ describe('CheckoutService', () => {
     });
   });
 
+  it('rejects an item withdrawn after it was added to the cart even with stock remaining', async () => {
+    tx.cart.findFirst.mockResolvedValue({
+      id: 'cart-1',
+      items: [buildCartItem({})],
+    });
+    tx.$executeRaw.mockResolvedValue(0);
+    tx.product.findUniqueOrThrow.mockResolvedValue({
+      name: 'Charizard VMAX',
+      stock: 12,
+      heldQty: 0,
+      isActive: false,
+    });
+    await expect(
+      service.checkout('cart-1', buildPickupDto()),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        errorCode: 'INSUFFICIENT_STOCK',
+        details: { items: [{ productId: CHARIZARD_ID, available: 0 }] },
+      },
+    });
+    expect(tx.orderLine.createMany).not.toHaveBeenCalled();
+    expect(tx.cart.delete).not.toHaveBeenCalled();
+  });
+
   describe('successful checkout', () => {
     it('snapshots productName/unitPriceUsd/quantity/lineTotalUsd per line, totalUsd, and the FX rate/totalVes exactly once from the current FxRateSetting row', async () => {
       tx.cart.findFirst.mockResolvedValue({
@@ -324,7 +354,26 @@ describe('CheckoutService', () => {
         ],
       });
 
+      const cover = '/uploads/public/pikachu.webp';
+      tx.productImage.findMany.mockResolvedValue([
+        { productId: PIKACHU_ID, url: cover },
+      ]);
       const result = await service.checkout('cart-1', buildPickupDto());
+      expect(tx.productImage.findMany).toHaveBeenCalledTimes(1);
+      expect(tx.orderLine.createMany).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            orderId: 'order-1',
+            productId: CHARIZARD_ID,
+            productImageUrl: null,
+          }),
+          expect.objectContaining({
+            orderId: 'order-1',
+            productId: PIKACHU_ID,
+            productImageUrl: cover,
+          }),
+        ],
+      });
 
       // 2*89.99 + 3*14.99 = 179.98 + 44.97 = 224.95
       expect(result.totalUsd).toBe(224.95);
@@ -335,6 +384,7 @@ describe('CheckoutService', () => {
         {
           productId: CHARIZARD_ID,
           productName: 'Charizard VMAX',
+          productImageUrl: null,
           unitPriceUsd: 89.99,
           quantity: 2,
           lineTotalUsd: 179.98,
@@ -342,6 +392,7 @@ describe('CheckoutService', () => {
         {
           productId: PIKACHU_ID,
           productName: 'Pikachu Promo Card',
+          productImageUrl: cover,
           unitPriceUsd: 14.99,
           quantity: 3,
           lineTotalUsd: 44.97,

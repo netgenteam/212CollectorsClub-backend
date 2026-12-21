@@ -31,6 +31,8 @@ describe('CheckoutService (account)', () => {
       cart: { findFirst: vi.fn(), delete: vi.fn() },
       fxRateSetting: { findUnique: vi.fn() },
       order: { create: vi.fn() },
+      productImage: { findMany: vi.fn().mockResolvedValue([]) },
+      orderLine: { createMany: vi.fn() },
       stockHold: { create: vi.fn() },
       orderStatusHistory: { create: vi.fn() },
       $executeRaw: vi.fn().mockResolvedValue(1),

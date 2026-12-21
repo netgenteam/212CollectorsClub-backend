@@ -59,7 +59,7 @@ export { detectImageMime };
  * `TCG_IMAGE_ALLOWED_HOSTS` allowlist, no credentials in the url, manual
  * redirects (max 2, each re-validated against the same rules), 10 s timeout,
  * byte cap `MAX_PRODUCT_IMAGE_BYTES`, content-type AND magic bytes must be
- * jpeg/png/webp and agree with each other. Built by a factory provider (see
+ * jpeg/png/webp/avif and agree with each other. Built by a factory provider (see
  * `AdminCatalogModule`); `fetchImpl`/`imagesDir` exist for unit tests.
  */
 export class HttpMasterCardImageDownloader implements MasterCardImageDownloader {
@@ -125,7 +125,9 @@ export class HttpMasterCardImageDownloader implements MasterCardImageDownloader 
       response = await this.fetchImpl(url.toString(), {
         redirect: 'manual',
         signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
-        headers: { Accept: 'image/jpeg,image/png,image/webp' },
+        headers: {
+          Accept: Object.keys(ALLOWED_PRODUCT_IMAGE_MIME_TYPES).join(','),
+        },
       });
       if (response.status < 300 || response.status >= 400) break;
       await response.body?.cancel().catch(() => undefined);
@@ -157,7 +159,7 @@ export class HttpMasterCardImageDownloader implements MasterCardImageDownloader 
     const bytes = await this.readCapped(response);
     const detected = detectImageMime(bytes);
     if (detected === null || detected !== declared) {
-      throw new Error('image bytes are not a valid jpeg/png/webp');
+      throw new Error('image bytes are not a valid jpeg/png/webp/avif');
     }
 
     const filename = `${randomUUID()}${ALLOWED_PRODUCT_IMAGE_MIME_TYPES[detected]}`;

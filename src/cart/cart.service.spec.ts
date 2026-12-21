@@ -25,6 +25,7 @@ describe('CartService', () => {
       deleteMany: ReturnType<typeof vi.fn>;
     };
     $executeRaw: ReturnType<typeof vi.fn>;
+    $queryRaw: ReturnType<typeof vi.fn>;
   };
   let prisma: {
     $transaction: ReturnType<typeof vi.fn>;
@@ -54,6 +55,7 @@ describe('CartService', () => {
         deleteMany: vi.fn(),
       },
       $executeRaw: vi.fn(),
+      $queryRaw: vi.fn().mockResolvedValue([{ anonymizedAt: null }]),
     };
     prisma = {
       $transaction: vi.fn((cb: (tx: unknown) => unknown) => cb(tx)),
@@ -214,6 +216,24 @@ describe('CartService', () => {
       expect(tx.cartItem.update).not.toHaveBeenCalled();
     });
 
+    it.each([null, 'customer-1'])(
+      'only adds active products for customer %s',
+      async (customerId) => {
+        tx.product.findUnique.mockResolvedValue(null);
+        const dto = buildDto();
+        await expect(
+          service.addItem(null, dto, customerId),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(tx.product.findUnique).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: dto.productId, isActive: true },
+          }),
+        );
+        expect(tx.cartItem.create).not.toHaveBeenCalled();
+        expect(tx.cartItem.update).not.toHaveBeenCalled();
+      },
+    );
+
     it('throws NotFoundException when the Product does not exist', async () => {
       tx.product.findUnique.mockResolvedValue(null);
 
@@ -303,6 +323,7 @@ describe('CartService', () => {
         .mockResolvedValueOnce({ id: 'existing-item-id' }); // still-exists re-check
       tx.$executeRaw.mockResolvedValue(0);
       tx.product.findUniqueOrThrow.mockResolvedValue({
+        isActive: true,
         stock: 10,
         heldQty: 3,
       });
@@ -314,6 +335,29 @@ describe('CartService', () => {
         response: {
           errorCode: 'INSUFFICIENT_STOCK',
           details: { availableStock: 7 },
+        },
+      });
+    });
+
+    it('reports zero available when a product in the cart was withdrawn with stock left', async () => {
+      tx.cart.findFirst.mockResolvedValue({ id: cartId });
+      tx.cartItem.findUnique.mockResolvedValue({
+        id: 'existing-item-id',
+        quantity: 1,
+      });
+      tx.$executeRaw.mockResolvedValue(0);
+      tx.product.findUniqueOrThrow.mockResolvedValue({
+        isActive: false,
+        stock: 10,
+        heldQty: 0,
+      });
+      await expect(
+        service.updateItemQuantity(cartId, productId, 2),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: {
+          errorCode: 'INSUFFICIENT_STOCK',
+          details: { availableStock: 0 },
         },
       });
     });

@@ -1,5 +1,5 @@
 import { unlink } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
 import {
   HttpStatus,
   Inject,
@@ -31,25 +31,32 @@ import type {
 } from './master-card-image-downloader.js';
 import type { GradingCompany } from '../catalog/grading-company.js';
 import type { Franchise, ProductType } from '../generated/prisma/enums.js';
-import { derivedTagSlugs, SEEDED_SLUGS } from './seeded-taxonomy.js';
+import {
+  derivedTagSlugs,
+  SEEDED_SLUGS,
+  SEEDED_TAXONOMY,
+  STANDARD_ROOTS,
+} from './seeded-taxonomy.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import type { MarketReferenceInputDto } from './dto/market-reference-input.dto.js';
 import { ReorderProductImagesDto } from './dto/reorder-product-images.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 import { AdjustProductStockDto } from './dto/adjust-product-stock.dto.js';
+import type { OpenBoxDto } from './dto/open-box.dto.js';
+import { assertBoxPair } from './box-opening.js';
 import {
   AdminProductResponseDto,
   AdminProductImageDto,
 } from './dto/admin-product-response.dto.js';
 import {
   buildProductImagePublicUrl,
-  PRODUCT_IMAGES_SUBDIR,
   PUBLIC_STATIC_PREFIX,
   UPLOADS_PUBLIC_ROOT,
 } from './product-image-upload-paths.constants.js';
 
 type ProductWithRelations = Product & {
   category: Category;
+  boxOpenings: { packProductId: string; packsPerBox: number }[];
   taxonomyTags: {
     category: Pick<Category, 'id' | 'name' | 'slug' | 'dimension'>;
   }[];
@@ -59,6 +66,11 @@ type ProductWithRelations = Product & {
 
 const PRODUCT_INCLUDE = {
   category: true,
+  boxOpenings: {
+    select: { packProductId: true, packsPerBox: true },
+    orderBy: { sequence: 'desc' },
+    take: 1,
+  },
   // Story 13.5 (AD-36): one batched relation query for any number of products.
   taxonomyTags: {
     select: {
@@ -173,39 +185,11 @@ async function cleanupUploadedFiles(
   );
 }
 
-/**
- * Story 8.2 (FR-22, NFR-3, NFR-4; AD-2, AD-11, AD-12). Admin CRUD over
- * `Product`/`ProductImage` — the second Epic 8 service to consume
- * `AdminAuthGuard`, following `AdminCategoriesService`'s exact "translate
- * the known Prisma error code, rethrow anything else" shape.
- *
- * **Deactivate vs. delete — the actual design decision this story asks
- * for**: `Product` participates in THREE foreign keys that carry no
- * explicit `onDelete` in `prisma/schema.prisma` — `OrderLine.productId`,
- * `CartItem.productId` and `StockHold.productId` — which Prisma/Postgres
- * therefore default to `RESTRICT`-equivalent (`NO ACTION`) at the DB level
- * (confirmed by inspection of the schema; only `ContactInquiry.productId`
- * is `SetNull` and only `ProductImage.productId` is `Cascade`). A real
- * `DELETE FROM "Products"` while ANY row in those three tables still
- * references this Product is therefore physically rejected by Postgres
- * itself, before this service has to reason about which of the three it
- * was — exactly the guarantee this story's AC needs ("past Orders still
- * show what was actually purchased", i.e. `OrderLine` must never be
- * touched). `remove()` below reuses `AdminCategoriesService.remove`'s own
- * pattern (Story 8.1): attempt the real delete first (no pre-check
- * `SELECT COUNT(*)`, which would be a TOCTOU race), and translate the
- * resulting `P2003` into an automatic **fallback to deactivation**
- * (`isActive = false`) rather than a bare error — a single `DELETE` call
- * from the Admin's point of view always succeeds at "this Product is gone
- * from the storefront", either by actually removing the row (a Product
- * with zero historical references) or by deactivating it (one with
- * history) — the response body's `hardDeleted` flag tells the caller which
- * happened. `PATCH { isActive: false }` (`update()`) is the other, fully
- * explicit way to reach the same deactivated state (and the only way to
- * reactivate via `isActive: true`) — both paths write the exact same
- * column, so there is only ever one "is this Product hidden" bit to reason
- * about.
- */
+const RESTORE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+type LifecycleAction =
+  'PRODUCT_ARCHIVED' | 'PRODUCT_DELETED' | 'PRODUCT_RESTORED';
+
 @Injectable()
 export class AdminProductsService {
   private readonly logger = new Logger(AdminProductsService.name);
@@ -277,6 +261,7 @@ export class AdminProductsService {
           dto.categoryIds ?? [],
           dto.franchise,
           dto.productType,
+          product.categoryId,
         );
         this.addProductCreated(audit, admin, product, 'MANUAL');
         return product;
@@ -434,6 +419,7 @@ export class AdminProductsService {
               dto.categoryIds ?? [],
               card.franchise,
               'SINGLE_CARD',
+              product.categoryId,
             );
             this.addProductCreated(audit, admin, product, 'MASTER_CARD');
             return product;
@@ -462,12 +448,27 @@ export class AdminProductsService {
     return this.findOne(createdId!);
   }
 
-  /** Admin listing — every Product regardless of `isActive` (unlike the
-   * public `GET /api/v1/products`, Story 2.2, which Story 8.2 now filters
-   * to `isActive: true` only). No pagination/search — out of this story's
-   * scope; the public catalog already owns that (Epic 2). */
-  async findAll(): Promise<AdminProductResponseDto[]> {
+  async findAll(state?: string): Promise<AdminProductResponseDto[]> {
+    let where: Prisma.ProductWhereInput;
+    switch (state) {
+      case undefined:
+        where = { archivedAt: null, deletedAt: null };
+        break;
+      case 'archived':
+        where = { archivedAt: { not: null } };
+        break;
+      case 'trash':
+        where = { deletedAt: { gt: new Date(Date.now() - RESTORE_WINDOW_MS) } };
+        break;
+      default:
+        throw new ApiException(
+          HttpStatus.BAD_REQUEST,
+          'INVALID_PRODUCT_STATE',
+          'Expected archived or trash.',
+        );
+    }
     const products = await this.prisma.product.findMany({
+      where,
       include: PRODUCT_INCLUDE,
       orderBy: { name: 'asc' },
     });
@@ -572,6 +573,7 @@ export class AdminProductsService {
       // AD-38: tags are rewritten when `categoryIds` is sent OR an enum that
       // drives the derived tags changes (then the stored tags are re-merged).
       const touchesTags =
+        dto.categoryId !== undefined ||
         dto.categoryIds !== undefined ||
         dto.franchise !== undefined ||
         dto.productType !== undefined;
@@ -582,68 +584,47 @@ export class AdminProductsService {
         dto.priceUsd !== undefined ||
         dto.stock !== undefined ||
         dto.isActive !== undefined;
-      if (marketRefs === undefined && !touchesTags && !audited) {
-        await this.prisma.product.update({ where: { id }, data });
-      } else {
-        // Story 11.4 semantics: an array (even []) REPLACES every stored
-        // reference atomically with the product update; omitted = untouched.
-        await this.audit.transaction(async (tx, audit) => {
-          if (touchesTags || audited) {
-            // Row lock serialises concurrent PATCHes of the same product, so
-            // delete+create of tags never interleaves (AC14), and the audited
-            // `before` of price/stock is exactly the previous committed `after`.
-            await this.lockProductOrThrow(tx, id);
-          }
-          const prev = audited
-            ? await tx.product.findUnique({
-                where: { id },
-                select: { priceUsd: true, stock: true, isActive: true },
-              })
-            : null;
-          const stored = await tx.product.update({
-            where: { id },
-            data,
-            select: {
-              franchise: true,
-              productType: true,
-              priceUsd: true,
-              stock: true,
-              isActive: true,
-              taxonomyTags: { select: { categoryId: true } },
-            },
-          });
-          if (prev) {
-            this.addCatalogEvents(audit, admin, id, prev, stored);
-            this.addActiveEvent(
-              audit,
-              admin,
-              id,
-              prev.isActive,
-              stored.isActive,
-              'UPDATE',
-            );
-          }
-          if (marketRefs !== undefined) {
-            await tx.productMarketReference.deleteMany({
-              where: { productId: id },
-            });
-            if (marketRefs.length > 0) {
-              await tx.productMarketReference.createMany({
-                data: toMarketReferenceRows(id, marketRefs),
-              });
-            }
-          }
-          if (touchesTags) {
-            await this.replaceTags(
-              tx,
-              id,
-              dto.categoryIds ?? stored.taxonomyTags.map((t) => t.categoryId),
-              stored.franchise,
-              stored.productType,
-            );
-          }
+      // All edits and lifecycle changes serialize on the same row.
+      await this.audit.transaction(async (tx, audit) => {
+        const prev = await this.lockEditableProduct(tx, id);
+        const stored = await tx.product.update({
+          where: { id },
+          data,
+          select: {
+            franchise: true,
+            productType: true,
+            categoryId: true,
+            priceUsd: true,
+            stock: true,
+            isActive: true,
+            taxonomyTags: { select: { categoryId: true } },
+          },
         });
-      }
+        if (audited) {
+          this.addCatalogEvents(audit, admin, id, prev, stored);
+          this.addActiveEvent(audit, admin, id, prev.isActive, stored.isActive);
+        }
+        if (marketRefs !== undefined) {
+          await tx.productMarketReference.deleteMany({
+            where: { productId: id },
+          });
+          if (marketRefs.length > 0) {
+            await tx.productMarketReference.createMany({
+              data: toMarketReferenceRows(id, marketRefs),
+            });
+          }
+        }
+        if (touchesTags) {
+          await this.replaceTags(
+            tx,
+            id,
+            dto.categoryIds ?? stored.taxonomyTags.map((t) => t.categoryId),
+            stored.franchise,
+            stored.productType,
+            stored.categoryId,
+          );
+        }
+      });
     } catch (err) {
       if (isPrismaKnownError(err, 'P2025')) {
         throw productNotFoundException(id);
@@ -705,11 +686,7 @@ export class AdminProductsService {
     try {
       // Story 20.5: `PRODUCT_STOCK_ADJUSTED` in the same transaction (flushed last).
       await this.audit.transaction(async (tx, audit) => {
-        await this.lockProductOrThrow(tx, id);
-        const prev = await tx.product.findUniqueOrThrow({
-          where: { id },
-          select: { priceUsd: true, stock: true },
-        });
+        const prev = await this.lockEditableProduct(tx, id);
         const stored = await tx.product.update({
           where: { id },
           data: { stock: dto.stock },
@@ -726,90 +703,137 @@ export class AdminProductsService {
     return this.findOne(id);
   }
 
-  /** See this class's own doc comment for the full delete-vs-deactivate
-   * writeup. `hardDeleted: true` = the row is actually gone (and its
-   * ProductImage files best-effort unlinked from disk); `hardDeleted:
-   * false` = Postgres rejected the real delete (P2003, historical
-   * OrderLine/CartItem/StockHold references) and this call fell back to
-   * `isActive = false` instead — the Product row (and every OrderLine that
-   * snapshots it) is untouched. */
-  async remove(
+  async openBox(
     id: string,
-    admin?: Pick<AuthenticatedAdminUser, 'id'>,
-  ): Promise<{ id: string; hardDeleted: boolean }> {
-    const existing = await this.prisma.product.findUnique({
-      where: { id },
-      select: { id: true, images: { select: { url: true } } },
-    });
-    if (!existing) {
-      throw productNotFoundException(id);
-    }
+    dto: OpenBoxDto,
+    admin: Pick<AuthenticatedAdminUser, 'id'>,
+  ): Promise<OpenBoxDto> {
+    const boxProductId = id.toLowerCase();
+    const packProductId = dto.packProductId.toLowerCase();
+    const requestId = dto.requestId.toLowerCase();
+    const packsPerBox = dto.packsPerBox;
 
-    try {
-      // Story 20.5: `PRODUCT_DELETED` (what the row was, no description) in the same transaction
-      // as the DELETE: the row lock makes `before` the committed state, the event is flushed last.
-      await this.audit.transaction(async (tx, audit) => {
-        await this.lockProductOrThrow(tx, id);
-        const prev = await tx.product.findUniqueOrThrow({
-          where: { id },
-          select: {
-            priceUsd: true,
-            stock: true,
-            isActive: true,
-            masterCardId: true,
-          },
-        });
-        await tx.product.delete({ where: { id } });
-        audit.add({
-          ...adminActor(admin),
-          action: 'PRODUCT_DELETED',
-          entityType: 'Product',
-          entityId: id,
-          // No name/slug: a catalog title ("PSA 10 ... 1999") trips the phone/cedula
-          // detectors of the payload guard; the id is what the event is about.
-          before: payload({
-            priceUsd: prev.priceUsd,
-            stock: prev.stock,
-            isActive: prev.isActive,
-            fromMasterCard: prev.masterCardId !== null,
-          }),
-          after: null,
-        });
-      });
-    } catch (err) {
-      if (isPrismaKnownError(err, 'P2025')) {
-        throw productNotFoundException(id);
-      }
-      // P2003 = foreign key constraint violation — at least one OrderLine/
-      // CartItem/StockHold still references this Product (see class doc
-      // comment). Deactivate instead of leaving the caller with a bare
-      // error; the Product (and every historical OrderLine snapshot) is
-      // left completely untouched by this branch. (The aborted transaction
-      // above wrote no event; the deactivation writes its own.)
-      if (isPrismaKnownError(err, 'P2003')) {
-        await this.audit.transaction(async (tx, audit) => {
-          await this.lockProductOrThrow(tx, id);
-          const prev = await tx.product.findUniqueOrThrow({
-            where: { id },
-            select: { isActive: true },
-          });
-          await tx.product.update({ where: { id }, data: { isActive: false } });
-          this.addActiveEvent(
-            audit,
-            admin,
-            id,
-            prev.isActive,
-            false,
-            'DELETE_FALLBACK',
+    await this.audit.transaction(async (tx, audit) => {
+      // Serialize concurrent retries before looking up the receipt, even if
+      // the caller accidentally reuses the key with a different pair.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(21224, hashtext(${requestId}))`;
+      const previous = await tx.boxOpening.findUnique({ where: { requestId } });
+      if (previous) {
+        if (
+          previous.boxProductId !== boxProductId ||
+          previous.packProductId !== packProductId ||
+          previous.packsPerBox !== packsPerBox
+        ) {
+          throw new ApiException(
+            HttpStatus.CONFLICT,
+            'BOX_REQUEST_CONFLICT',
+            'The request ID already belongs to a different opening.',
           );
-        });
-        return { id, hardDeleted: false };
+        }
+        return;
       }
-      throw err;
-    }
 
-    await this.cleanupImageFiles(existing.images.map((image) => image.url));
-    return { id, hardDeleted: true };
+      // All conversions take product locks in the same order. Checkout and
+      // lifecycle changes also lock these rows before changing availability.
+      const [firstId, secondId] = [boxProductId, packProductId].sort();
+      const first = await this.lockEditableProduct(tx, firstId);
+      const second = await this.lockEditableProduct(tx, secondId);
+      const [box, pack] =
+        first.id === boxProductId ? [first, second] : [second, first];
+      await assertBoxPair(tx, box, pack);
+      if (box.stock <= box.heldQty) {
+        throw new ApiException(
+          HttpStatus.CONFLICT,
+          'INSUFFICIENT_STOCK',
+          'No unreserved box is available.',
+        );
+      }
+      if (pack.stock > 2_147_483_647 - packsPerBox) {
+        throw new ApiException(
+          HttpStatus.CONFLICT,
+          'PACK_STOCK_LIMIT',
+          'Opening the box would exceed the stock limit.',
+        );
+      }
+      for (const [product, delta] of [
+        [box, -1],
+        [pack, packsPerBox],
+      ] as const) {
+        const stored = await tx.product.update({
+          where: { id: product.id },
+          data: { stock: { increment: delta } },
+          select: { priceUsd: true, stock: true },
+        });
+        this.addCatalogEvents(audit, admin, product.id, product, stored);
+      }
+      await tx.boxOpening.create({
+        data: { boxProductId, packProductId, packsPerBox, requestId },
+      });
+    });
+    return { packProductId, packsPerBox, requestId };
+  }
+
+  async remove(id: string, admin?: Pick<AuthenticatedAdminUser, 'id'>) {
+    await this.changeLifecycle(id, 'PRODUCT_DELETED', admin);
+    return { id, hardDeleted: false, trashed: true };
+  }
+
+  async changeLifecycle(
+    id: string,
+    action: LifecycleAction,
+    admin?: Pick<AuthenticatedAdminUser, 'id'>,
+  ): Promise<void> {
+    await this.audit.transaction(async (tx, audit) => {
+      const current = await this.lockProductOrThrow(tx, id);
+      const now = new Date();
+      if (action === 'PRODUCT_RESTORED') {
+        if (!current.deletedAt && !current.archivedAt) return;
+        if (
+          current.deletedAt &&
+          now.getTime() - current.deletedAt.getTime() >= RESTORE_WINDOW_MS
+        ) {
+          throw new ApiException(
+            HttpStatus.GONE,
+            'PRODUCT_RESTORE_EXPIRED',
+            'The 30-day restoration period has expired.',
+          );
+        }
+      } else if (action === 'PRODUCT_ARCHIVED') {
+        if (current.deletedAt) {
+          throw new ApiException(
+            HttpStatus.CONFLICT,
+            'PRODUCT_IN_TRASH',
+            'A trashed product cannot be archived.',
+          );
+        }
+        if (current.archivedAt) return;
+      } else if (current.deletedAt) {
+        // A retry must never restart the 30-day window.
+        return;
+      }
+
+      const data = {
+        isActive: false,
+        archivedAt: action === 'PRODUCT_ARCHIVED' ? now : null,
+        deletedAt: action === 'PRODUCT_DELETED' ? now : null,
+      };
+      await tx.product.update({ where: { id }, data });
+      audit.add({
+        ...adminActor(admin),
+        action,
+        entityType: 'Product',
+        entityId: id,
+        before: payload({
+          priceUsd: current.priceUsd,
+          stock: current.stock,
+          isActive: current.isActive,
+          fromMasterCard: current.masterCardId !== null,
+          archivedAt: current.archivedAt,
+          deletedAt: current.deletedAt,
+        }),
+        after: payload(data),
+      });
+    });
   }
 
   /** Story 8.2 AC4: `POST .../products/:id/images` — appends >=1
@@ -823,29 +847,27 @@ export class AdminProductsService {
       throw productImageRequiredException();
     }
 
-    const product = await this.prisma.product.findUnique({
-      where: { id },
-      select: { id: true },
-    });
-    if (!product) {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await this.lockEditableProduct(tx, id);
+        const maxSortOrder = await tx.productImage.aggregate({
+          where: { productId: id },
+          _max: { sortOrder: true },
+        });
+        const startOrder = (maxSortOrder._max.sortOrder ?? -1) + 1;
+        await tx.productImage.createMany({
+          data: files.map((file, index) => ({
+            productId: id,
+            url: buildProductImagePublicUrl(file.filename),
+            altText: null,
+            sortOrder: startOrder + index,
+          })),
+        });
+      });
+    } catch (error) {
       await cleanupUploadedFiles(files);
-      throw productNotFoundException(id);
+      throw error;
     }
-
-    const maxSortOrder = await this.prisma.productImage.aggregate({
-      where: { productId: id },
-      _max: { sortOrder: true },
-    });
-    const startOrder = (maxSortOrder._max.sortOrder ?? -1) + 1;
-
-    await this.prisma.productImage.createMany({
-      data: files.map((file, index) => ({
-        productId: id,
-        url: buildProductImagePublicUrl(file.filename),
-        altText: null,
-        sortOrder: startOrder + index,
-      })),
-    });
 
     return this.findOne(id);
   }
@@ -857,7 +879,7 @@ export class AdminProductsService {
    * transaction. The physical file is unlinked post-commit, tolerantly. */
   async removeImage(productId: string, imageId: string): Promise<void> {
     const url = await this.prisma.$transaction(async (tx) => {
-      await this.lockProductOrThrow(tx, productId);
+      await this.lockEditableProduct(tx, productId);
 
       const image = await tx.productImage.findFirst({
         where: { id: imageId, productId },
@@ -879,10 +901,15 @@ export class AdminProductsService {
       }
 
       await tx.productImage.delete({ where: { id: image.id } });
-      return image.url;
+      // Checkout reads the cover after locking this same product.
+      const snapshot = await tx.orderLine.findFirst({
+        where: { productImageUrl: image.url },
+        select: { id: true },
+      });
+      return snapshot ? null : image.url;
     });
 
-    await this.unlinkPublicImageFile(url);
+    if (url) await this.unlinkPublicImageFile(url);
   }
 
   /** Story 12.1 (FR-39, AD-30): reassigns `sortOrder` 0..n-1 following
@@ -893,7 +920,7 @@ export class AdminProductsService {
     dto: ReorderProductImagesDto,
   ): Promise<AdminProductResponseDto> {
     await this.prisma.$transaction(async (tx) => {
-      await this.lockProductOrThrow(tx, productId);
+      await this.lockEditableProduct(tx, productId);
 
       const current = await tx.productImage.findMany({
         where: { productId },
@@ -936,12 +963,30 @@ export class AdminProductsService {
     submitted: readonly string[],
     franchise: Franchise,
     productType: ProductType,
+    primaryId: string,
   ): Promise<void> {
     const unique = [...new Set(submitted.map((id) => id.toLowerCase()))];
     const derivedSlugs = derivedTagSlugs(franchise, productType);
     const rows = await tx.category.findMany({
-      where: { OR: [{ id: { in: unique } }, { slug: { in: derivedSlugs } }] },
-      select: { id: true, slug: true },
+      where: {
+        OR: [
+          { id: { in: [...unique, primaryId] } },
+          { slug: { in: derivedSlugs } },
+        ],
+      },
+      select: {
+        id: true,
+        slug: true,
+        dimension: true,
+        isActive: true,
+        parent: {
+          select: {
+            slug: true,
+            isActive: true,
+            parent: { select: { slug: true, isActive: true } },
+          },
+        },
+      },
     });
     const byId = new Map(rows.map((r) => [r.id, r]));
     const missing = unique.filter((id) => !byId.has(id));
@@ -953,7 +998,25 @@ export class AdminProductsService {
     for (const id of unique) {
       if (!seeded.has(byId.get(id)!.slug)) finalIds.add(id);
     }
+    // An explicit sealed format replaces the broad enum-derived tag. Otherwise
+    // an ETB would also count as a booster box in public facets.
+    const hasSpecificFormat = rows.some(
+      (row) =>
+        (finalIds.has(row.id) || row.id === primaryId) &&
+        !seeded.has(row.slug) &&
+        row.isActive &&
+        row.parent?.isActive !== false &&
+        row.parent?.parent?.isActive !== false &&
+        (row.dimension === 'SEALED_FORMAT' ||
+          row.parent?.slug === STANDARD_ROOTS.SEALED_FORMAT.slug ||
+          row.parent?.parent?.slug === STANDARD_ROOTS.SEALED_FORMAT.slug),
+    );
     for (const row of rows) {
+      if (
+        hasSpecificFormat &&
+        row.slug === SEEDED_TAXONOMY.productType[productType]
+      )
+        continue;
       if (derivedSlugs.includes(row.slug)) finalIds.add(row.id);
     }
     await tx.productCategory.deleteMany({ where: { productId } });
@@ -1049,7 +1112,6 @@ export class AdminProductsService {
     productId: string,
     was: boolean,
     now: boolean,
-    via: 'UPDATE' | 'DELETE_FALLBACK',
   ): void {
     if (was === now) return;
     audit.add({
@@ -1058,20 +1120,47 @@ export class AdminProductsService {
       entityType: 'Product',
       entityId: productId,
       before: { isActive: was },
-      after: { productId, isActive: now, via },
+      after: { productId, isActive: now, via: 'UPDATE' },
     });
   }
 
   private async lockProductOrThrow(
     tx: Prisma.TransactionClient,
     productId: string,
-  ): Promise<void> {
-    const rows = await tx.$queryRaw<
-      Array<{ id: string }>
-    >`SELECT "id" FROM "Products" WHERE "id" = ${productId}::uuid FOR UPDATE`;
-    if (rows.length === 0) {
-      throw productNotFoundException(productId);
+  ) {
+    const [product] = await tx.$queryRaw<
+      Array<
+        Pick<
+          Product,
+          | 'archivedAt'
+          | 'id'
+          | 'heldQty'
+          | 'franchise'
+          | 'productType'
+          | 'deletedAt'
+          | 'isActive'
+          | 'priceUsd'
+          | 'stock'
+          | 'masterCardId'
+        >
+      >
+    >`SELECT "id", "heldQty", "franchise", "productType",
+             "archivedAt", "deletedAt", "isActive", "priceUsd", "stock", "masterCardId"
+      FROM "Products" WHERE "id" = ${productId}::uuid FOR UPDATE`;
+    if (!product) throw productNotFoundException(productId);
+    return product;
+  }
+
+  private async lockEditableProduct(tx: Prisma.TransactionClient, id: string) {
+    const product = await this.lockProductOrThrow(tx, id);
+    if (product.archivedAt || product.deletedAt) {
+      throw new ApiException(
+        HttpStatus.CONFLICT,
+        'PRODUCT_RESTORE_REQUIRED',
+        'Restore the product before editing it.',
+      );
     }
+    return product;
   }
 
   /** Post-commit, tolerant unlink: the physical path is derived from `url`
@@ -1102,29 +1191,6 @@ export class AdminProductsService {
     }
   }
 
-  /** Best-effort disk cleanup after a real (non-fallback) hard delete —
-   * only ever unlinks a path this service itself generated (the
-   * `PUBLIC_STATIC_PREFIX + PRODUCT_IMAGES_SUBDIR/` prefix check), same
-   * defensive posture as never trusting client input for a disk path
-   * (Story 4.2's rationale). A failure here is logged-and-swallowed, never
-   * surfaced on top of the delete the caller already got confirmed. */
-  private async cleanupImageFiles(urls: readonly string[]): Promise<void> {
-    const knownPrefix = `${PUBLIC_STATIC_PREFIX}${PRODUCT_IMAGES_SUBDIR}/`;
-    await Promise.all(
-      urls
-        .filter((url) => url.startsWith(knownPrefix))
-        .map((url) => {
-          const filename = url.slice(knownPrefix.length);
-          const absolutePath = join(
-            UPLOADS_PUBLIC_ROOT,
-            PRODUCT_IMAGES_SUBDIR,
-            filename,
-          );
-          return unlink(absolutePath).catch(() => undefined);
-        }),
-    );
-  }
-
   private toDto(product: ProductWithRelations): AdminProductResponseDto {
     const images: AdminProductImageDto[] = product.images.map((image) => ({
       id: image.id,
@@ -1145,7 +1211,10 @@ export class AdminProductsService {
       priceUsd: Number(product.priceUsd),
       stock: product.stock,
       heldQty: product.heldQty,
+      ...product.boxOpenings?.[0],
       isActive: product.isActive,
+      archivedAt: product.archivedAt?.toISOString() ?? null,
+      deletedAt: product.deletedAt?.toISOString() ?? null,
       isPreorder: product.isPreorder,
       releaseDate: product.releaseDate?.toISOString() ?? null,
       gradingCompany: product.gradingCompany as GradingCompany | null,

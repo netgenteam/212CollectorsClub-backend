@@ -147,6 +147,13 @@ export class OrderLookupLineDto {
   @ApiProperty({ example: 'Charizard VMAX' })
   productName: string;
 
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Product cover at checkout, when available.',
+  })
+  productImageUrl: string | null;
+
   @ApiProperty({ example: 89.99 })
   unitPriceUsd: number;
 

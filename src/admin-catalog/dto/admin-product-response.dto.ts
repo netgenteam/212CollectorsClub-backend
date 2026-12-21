@@ -98,12 +98,24 @@ export class AdminProductResponseDto {
   })
   heldQty: number;
 
+  @ApiPropertyOptional({ format: 'uuid' })
+  packProductId?: string;
+
+  @ApiPropertyOptional({ minimum: 1, maximum: 1000 })
+  packsPerBox?: number;
+
   @ApiProperty({
     example: true,
     description:
       'false = deactivated: hidden from GET /api/v1/products and /products/:id (public), still visible/editable here.',
   })
   isActive: boolean;
+
+  @ApiProperty({ nullable: true, type: String, format: 'date-time' })
+  archivedAt: string | null;
+
+  @ApiProperty({ nullable: true, type: String, format: 'date-time' })
+  deletedAt: string | null;
 
   @ApiProperty({ example: false, description: 'Preorder flag (Story 11.1).' })
   isPreorder: boolean;

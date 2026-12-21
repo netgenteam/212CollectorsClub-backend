@@ -153,6 +153,12 @@ describe('TCG nightly sync (e2e, Story 15.7)', () => {
   it('AC3/4/8/9/11: updates auto-sync products only, null price keeps price, audits variations', async () => {
     const big = await link(1, 1, { priceUsd: '1.00' });
     const small = await link(3, 4, { priceUsd: '1.00', isActive: false });
+    const archived = await link(1, 5, { priceUsd: '3.22', isActive: false });
+    await prisma.product.update({
+      where: { id: archived.id },
+      data: { archivedAt: new Date() },
+    });
+    fake.setPrice(CARD(1, 5), 22);
     const off = await link(1, 2, { priceUsd: '3.33', autoSyncPrice: false });
     const manualFlag = await link(1, 3, { priceUsd: '4.44', isManual: true });
     const priceless = await link(1, 11, { priceUsd: '7.77' });
@@ -191,6 +197,7 @@ describe('TCG nightly sync (e2e, Story 15.7)', () => {
     expect(res.status).toBe('SUCCEEDED');
     expect(await price(big.id)).toBe(10);
     expect(await price(small.id)).toBe(target);
+    expect(await price(archived.id)).toBe(3.22);
     expect(await price(off.id)).toBe(3.33);
     expect(await price(manualFlag.id)).toBe(4.44);
     expect(await price(priceless.id)).toBe(7.77); // null API price

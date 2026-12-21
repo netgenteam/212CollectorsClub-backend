@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -13,9 +13,12 @@ import { AppModule } from './../src/app.module.js';
 import { createGlobalValidationPipe } from './../src/common/global-validation-pipe.js';
 import { PrismaService } from './../src/prisma/prisma.service.js';
 import {
+  MAX_PRODUCT_IMAGE_BYTES,
+  PRODUCT_IMAGES_DIR,
   PUBLIC_STATIC_PREFIX,
   UPLOADS_PUBLIC_ROOT,
 } from './../src/admin-catalog/product-image-upload-paths.constants.js';
+import { avifOf } from './fixtures/simulator-images.js';
 import { withBuyerId } from './helpers/buyer-id.js';
 
 interface ApiErrorBody {
@@ -149,7 +152,7 @@ describe('AdminProductsController (e2e)', () => {
       .set('Authorization', `Bearer ${accessToken}`);
   }
 
-  function createProductRequest(overrides: Record<string, string> = {}) {
+  function createProductFields(overrides: Record<string, string> = {}) {
     const slug = overrides.slug ?? uniqueSlug('e2e-product');
     return authed('post', '/api/v1/admin/products')
       .field('name', overrides.name ?? 'E2E Test Product')
@@ -160,9 +163,142 @@ describe('AdminProductsController (e2e)', () => {
       .field('rarity', overrides.rarity ?? 'COMMON')
       .field('priceUsd', overrides.priceUsd ?? '19.99')
       .field('stock', overrides.stock ?? '10')
-      .field('categoryId', overrides.categoryId ?? SEEDED_CATEGORY_ID)
-      .attach('images', IMAGE_FIXTURE_PATH);
+      .field('categoryId', overrides.categoryId ?? SEEDED_CATEGORY_ID);
   }
+
+  function createProductRequest(overrides: Record<string, string> = {}) {
+    return createProductFields(overrides).attach('images', IMAGE_FIXTURE_PATH);
+  }
+
+  it('24.4: creates and appends AVIF photos and rejects invalid batches before publication', async () => {
+    const image = avifOf(400, 500);
+    const metadata = { filename: 'front.avif', contentType: 'image/avif' };
+    const res = await createProductFields()
+      .attach('images', image, metadata)
+      .expect(201);
+    const product = res.body as AdminProduct;
+    const path = `/api/v1/admin/products/${product.id}/images`;
+    try {
+      const added = await authed('post', path)
+        .attach('images', image, metadata)
+        .expect(201);
+      product.images = (added.body as AdminProduct).images;
+      expect(product.images).toHaveLength(2);
+      for (const photo of product.images) {
+        expect(photo.url).toMatch(/\.avif$/);
+        await request(app.getHttpServer())
+          .get(photo.url)
+          .expect(200)
+          .expect('Content-Type', /image\/avif/);
+      }
+
+      const stagingDir = join(
+        process.cwd(),
+        'uploads',
+        'private',
+        'product-staging',
+      );
+      const before = await readdir(PRODUCT_IMAGES_DIR);
+      const staged = await readdir(stagingDir);
+      const invalid = await authed('post', path)
+        .attach('images', IMAGE_FIXTURE_PATH)
+        .attach('images', Buffer.from('<svg/>'), metadata)
+        .expect(400);
+      expect((invalid.body as ApiErrorBody).errorCode).toBe(
+        'UNSUPPORTED_FILE_TYPE',
+      );
+      await authed('post', path)
+        .attach('images', Buffer.alloc(MAX_PRODUCT_IMAGE_BYTES + 1), metadata)
+        .expect(413);
+      await createProductFields({ stock: '-1' })
+        .attach('images', image, metadata)
+        .expect(400);
+      expect(await readdir(PRODUCT_IMAGES_DIR)).toEqual(before);
+      expect(await readdir(stagingDir)).toEqual(staged);
+      expect(
+        await prisma.productImage.count({ where: { productId: product.id } }),
+      ).toBe(2);
+    } finally {
+      await prisma.product.delete({ where: { id: product.id } });
+      for (const photo of product.images) {
+        await unlink(
+          join(
+            UPLOADS_PUBLIC_ROOT,
+            photo.url.slice(PUBLIC_STATIC_PREFIX.length),
+          ),
+        );
+      }
+    }
+  });
+
+  it('opens one box once under concurrent retries and preserves reserved stock', async () => {
+    const product = (productType: 'BOOSTER_BOX' | 'BOOSTER_PACK') =>
+      prisma.product.create({
+        data: {
+          name: productType,
+          slug: uniqueSlug('open-box'),
+          description: 'Box opening test',
+          franchise: 'POKEMON',
+          productType,
+          rarity: 'COMMON',
+          categoryId: SEEDED_CATEGORY_ID,
+          priceUsd: 10,
+          stock: 2,
+          heldQty: 1,
+        },
+      });
+    const box = await product('BOOSTER_BOX');
+    const pack = await product('BOOSTER_PACK');
+    const path = `/api/v1/admin/products/${box.id}/open-box`;
+    const dto = {
+      packProductId: pack.id,
+      packsPerBox: 24,
+      requestId: randomUUID(),
+    };
+    try {
+      await request(app.getHttpServer()).post(path).send(dto).expect(401);
+      await authed('post', path)
+        .send({ ...dto, packsPerBox: 1001 })
+        .expect(400);
+      await Promise.all(
+        [1, 2].map(() => authed('post', path).send(dto).expect(200, dto)),
+      );
+      await authed('post', path)
+        .send({ ...dto, packsPerBox: 12 })
+        .expect(409);
+      await authed('post', path)
+        .send({ ...dto, requestId: randomUUID() })
+        .expect(409);
+      const response = await authed('get', '/api/v1/admin/products').expect(
+        200,
+      );
+      expect(response.body).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: box.id,
+            stock: 1,
+            heldQty: 1,
+            packProductId: pack.id,
+            packsPerBox: 24,
+          }),
+          expect.objectContaining({ id: pack.id, stock: 26, heldQty: 1 }),
+        ]),
+      );
+      expect(
+        await prisma.auditEvent.count({
+          where: {
+            action: 'PRODUCT_STOCK_ADJUSTED',
+            entityId: { in: [box.id, pack.id] },
+          },
+        }),
+      ).toBe(2);
+    } finally {
+      await prisma.boxOpening.deleteMany({ where: { boxProductId: box.id } });
+      await prisma.product.deleteMany({
+        where: { id: { in: [box.id, pack.id] } },
+      });
+    }
+  });
 
   describe('AdminAuthGuard gating — no token on any of the 5 verbs', () => {
     it('POST /api/v1/admin/products: 401 INVALID_ADMIN_TOKEN', async () => {
@@ -289,7 +425,7 @@ describe('AdminProductsController (e2e)', () => {
     });
   });
 
-  describe('deactivate vs. delete — a Product with a real historical Order', () => {
+  describe('product lifecycle and historical orders', () => {
     async function checkoutSingleProduct(productId: string): Promise<{
       orderId: string;
       orderAccessToken: string;
@@ -413,19 +549,29 @@ describe('AdminProductsController (e2e)', () => {
       }
     });
 
-    it('DELETE on a Product with a historical OrderLine: Postgres rejects the real delete (FK), falls back to isActive=false — hardDeleted: false, OrderLine untouched', async () => {
+    it('DELETE on a product with an order preserves the snapshot and puts it in trash', async () => {
       const slug = uniqueSlug('e2e-delete-with-history');
-      const createRes = await createProductRequest({ slug }).expect(201);
+      const createRes = await createProductRequest({ slug })
+        .attach('images', IMAGE_FIXTURE_PATH)
+        .expect(201);
       const created = createRes.body as AdminProduct;
-
+      const cover = created.images[0];
       const order = await checkoutSingleProduct(created.id);
 
       try {
+        await authed(
+          'delete',
+          `/api/v1/admin/products/${created.id}/images/${cover.id}`,
+        ).expect(204);
         const deleteRes = await authed(
           'delete',
           `/api/v1/admin/products/${created.id}`,
         ).expect(200);
-        expect(deleteRes.body).toEqual({ id: created.id, hardDeleted: false });
+        expect(deleteRes.body).toEqual({
+          id: created.id,
+          hardDeleted: false,
+          trashed: true,
+        });
 
         // The Product row still exists (deactivated), never actually
         // deleted — confirmed via the admin GET.
@@ -440,35 +586,71 @@ describe('AdminProductsController (e2e)', () => {
           .get(`/api/v1/orders/${order.orderId}`)
           .set('Authorization', `Bearer ${order.orderAccessToken}`)
           .expect(200);
-        expect((orderRes.body as OrderDetail).lines[0].productId).toBe(
-          created.id,
-        );
+        expect((orderRes.body as OrderDetail).lines[0]).toMatchObject({
+          productId: created.id,
+          productName: created.name,
+          productImageUrl: cover.url,
+          unitPriceUsd: created.priceUsd,
+        });
+        await request(app.getHttpServer()).get(cover.url).expect(200);
       } finally {
         await cleanupOrder(order.orderId);
-        // The Order (and its OrderLine) is gone now, so the FK that
-        // forced the fallback above no longer applies — a real delete
-        // succeeds, leaving no leftover row behind for other test runs.
-        await authed('delete', `/api/v1/admin/products/${created.id}`).catch(
-          () => undefined,
-        );
+        await prisma.product.delete({ where: { id: created.id } });
+        for (const image of created.images) {
+          await unlink(
+            join(
+              UPLOADS_PUBLIC_ROOT,
+              image.url.slice(PUBLIC_STATIC_PREFIX.length),
+            ),
+          );
+        }
       }
     });
 
-    it('DELETE on a Product with NO historical references: real delete succeeds — hardDeleted: true, then 404 everywhere', async () => {
-      const slug = uniqueSlug('e2e-delete-no-history');
-      const createRes = await createProductRequest({ slug }).expect(201);
-      const created = createRes.body as AdminProduct;
+    it('separates archive and trash, restores hidden, and rejects late restoration', async () => {
+      const created = (await createProductRequest().expect(201))
+        .body as AdminProduct;
+      const base = '/api/v1/admin/products';
+      const url = `${base}/${created.id}`;
+      const listed = async (query = '') => {
+        const response = await authed('get', base + query).expect(200);
+        return (response.body as AdminProduct[]).some(
+          (p) => p.id === created.id,
+        );
+      };
+      await authed('post', url + '/archive').expect(200);
+      expect(await listed()).toBe(false);
+      expect(await listed('?state=archived')).toBe(true);
+      expect(await listed('?state=trash')).toBe(false);
+      await authed('patch', url).send({ isActive: true }).expect(409);
+      await authed('post', url + '/restore').expect(200);
+      expect(await listed()).toBe(true);
+      expect((await authed('get', url)).body).toMatchObject({
+        isActive: false,
+        archivedAt: null,
+        deletedAt: null,
+      });
 
-      const deleteRes = await authed(
-        'delete',
-        `/api/v1/admin/products/${created.id}`,
-      ).expect(200);
-      expect(deleteRes.body).toEqual({ id: created.id, hardDeleted: true });
-
-      await authed('get', `/api/v1/admin/products/${created.id}`).expect(404);
+      await authed('delete', url).expect(200);
+      expect(await listed()).toBe(false);
+      expect(await listed('?state=trash')).toBe(true);
       await request(app.getHttpServer())
         .get(`/api/v1/products/${created.id}`)
         .expect(404);
+      await authed('post', url + '/restore').expect(200);
+      expect((await authed('get', url)).body).toMatchObject({
+        isActive: false,
+        stock: created.stock,
+        images: created.images,
+      });
+
+      await prisma.product.update({
+        where: { id: created.id },
+        data: { deletedAt: new Date(Date.now() - 31 * 86400000) },
+      });
+      await authed('delete', url).expect(200);
+      await authed('post', url + '/restore').expect(410);
+      expect(await listed('?state=trash')).toBe(false);
     });
   });
 

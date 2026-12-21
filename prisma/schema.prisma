@@ -128,19 +128,10 @@ model Product {
   /// needs to add the `StockHold` table later, not alter Product again
   /// mid-checkout-epic. Effective available stock = stock - heldQty.
   heldQty         Int             @default(0)
-  /// Story 8.2 (FR-22): closes the gap Stories 2.1/2.3 flagged ("deactivated
-  /// Product" had no real field yet). Defaults `true` so every Story 1.4
-  /// seed row stays publicly visible after this migration with no data
-  /// backfill needed. `CatalogService`'s public reads (`listProducts`,
-  /// `getProductDetail`) filter on this; `AdminProductsService`'s admin
-  /// reads never do (Admin must always see deactivated Products too).
-  /// **Deactivate, never a DB-level soft-delete flag pair** — this is the
-  /// ONLY mechanism `AdminProductsService.remove` falls back to when a real
-  /// `DELETE` is rejected by Postgres because the Product still has
-  /// historical `OrderLine`/`CartItem`/`StockHold` rows referencing it (see
-  /// that service's own doc comment for the full delete-vs-deactivate
-  /// policy writeup).
+  /// Only ordinary inventory may be publicly visible (DB check, AD-119).
   isActive        Boolean         @default(true)
+  archivedAt      DateTime?       @db.Timestamptz(3)
+  deletedAt       DateTime?       @db.Timestamptz(3)
   /// Story 11.1 (FR-35, AD-18): preorder flag; `releaseDate` is informational only.
   isPreorder      Boolean         @default(false)
   releaseDate     DateTime?       @db.Timestamptz
@@ -183,6 +174,8 @@ model Product {
   /// `heldQty`. Read-only back-reference — StockHoldService (Story 5.2)
   /// queries StockHold directly by `expiresAt`, never through this list.
   stockHolds       StockHold[]
+  boxOpenings      BoxOpening[] @relation("OpenedBox")
+  packReceipts     BoxOpening[] @relation("ReceivedPacks")
   /// Story 18.6 (AD-81): aggregated per-day interest signals and ranking rows.
   dailyStats       ProductDailyStat[]
   scores           ProductScore[]
@@ -198,6 +191,22 @@ model Product {
   @@index([editionLanguage])
   @@index([masterCardId])
   @@map("Products")
+}
+
+/// One successful conversion per request. The last entry supplies the panel defaults.
+model BoxOpening {
+  requestId     String   @id @db.Uuid
+  sequence      BigInt   @default(autoincrement())
+  boxProductId  String   @db.Uuid
+  packProductId String   @db.Uuid
+  packsPerBox   Int
+  createdAt     DateTime @default(now())
+  box           Product  @relation("OpenedBox", fields: [boxProductId], references: [id], onDelete: Restrict)
+  pack          Product  @relation("ReceivedPacks", fields: [packProductId], references: [id], onDelete: Restrict)
+
+  @@index([boxProductId, sequence(sort: Desc)])
+  @@index([packProductId])
+  @@map("Box_Openings")
 }
 
 /// Story 15.3 (FR-65, AD-53): local catalog of external master cards (tcgapi.dev).
@@ -731,6 +740,7 @@ model OrderLine {
   product   Product @relation(fields: [productId], references: [id])
 
   productName  String
+  productImageUrl String?
   unitPriceUsd Decimal @db.Decimal(10, 2)
   quantity     Int
   lineTotalUsd Decimal @db.Decimal(10, 2)

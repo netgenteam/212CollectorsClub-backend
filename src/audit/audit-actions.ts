@@ -108,6 +108,8 @@ export const AUDIT_ACTIONS = {
   PRODUCT_PRICE_CHANGED: { emittedBy: '20.5' },
   PRODUCT_STOCK_ADJUSTED: { emittedBy: '20.5' },
   PRODUCT_CREATED: { emittedBy: '20.5' },
+  PRODUCT_ARCHIVED: { emittedBy: '24.1' },
+  PRODUCT_RESTORED: { emittedBy: '24.1' },
   PRODUCT_DELETED: { emittedBy: '20.5' },
   PRODUCT_ACTIVE_CHANGED: { emittedBy: '20.5' },
   // ONE summary event per TCG ingest / nightly price sync run (counters), never a row per price.
@@ -158,7 +160,10 @@ export const AUDIT_ACTIONS = {
   PAYMENT_METHOD_DISABLED: { emittedBy: '23.2' },
 } as const satisfies Record<
   string,
-  { emittedBy: `${20 | 21 | 22 | 23}.${number}`; publicFields?: PublicFields }
+  {
+    emittedBy: `${20 | 21 | 22 | 23 | 24}.${number}`;
+    publicFields?: PublicFields;
+  }
 >;
 
 export type AuditAction = keyof typeof AUDIT_ACTIONS;

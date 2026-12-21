@@ -116,6 +116,18 @@ describe('CatalogService', () => {
             slug: 'charizard-vmax',
             isPreorder: true,
             releaseDate: new Date('2027-01-15T00:00:00.000Z'),
+            category: { id: 'main', name: 'Cartas', slug: 'cartas' },
+            categories: [
+              {
+                id: 'naruto',
+                name: 'Naruto',
+                slug: 'franchise-naruto',
+                dimension: 'FRANCHISE',
+              },
+            ],
+            gradingCompany: 'PSA',
+            gradeValue: '10',
+            certNumber: '123',
             priceUsd: '89.99',
             stock: 12,
             heldQty: 0,
@@ -145,6 +157,16 @@ describe('CatalogService', () => {
             slug: 'charizard-vmax',
             isPreorder: true,
             releaseDate: '2027-01-15T00:00:00.000Z',
+            category: { id: 'main', name: 'Cartas', slug: 'cartas' },
+            categories: [
+              {
+                id: 'naruto',
+                name: 'Naruto',
+                slug: 'franchise-naruto',
+                dimension: 'FRANCHISE',
+              },
+            ],
+            grading: { company: 'PSA', grade: '10', certNumber: '123' },
             price: 89.99,
             inStock: true,
             availableStock: 12,
@@ -299,6 +321,23 @@ describe('CatalogService', () => {
         'COLLECTOR_TIN',
         'ACCESSORY',
       ]);
+    });
+
+    it('only expands complete alias terms, using bound parameters for list and count', async () => {
+      await service.listProducts(buildQuery({ search: 'Radiance BB' }));
+      for (const call of [0, 1]) {
+        expect(sqlOf(call).values).toContain('radiance');
+        expect(sqlOf(call).values).toContain('Radiance BB');
+        expect(sqlOf(call).values).toContainEqual(
+          expect.stringContaining('booster[-[:space:]]+bundle'),
+        );
+        expect(sqlOf(call).sql).not.toContain('radiance');
+      }
+    });
+
+    it('keeps unrelated words containing an abbreviation literal', async () => {
+      await service.listProducts(buildQuery({ search: 'hobby' }));
+      expect(sqlOf(0).sql).not.toContain('~*');
     });
 
     it('maps SINGLES to SINGLE_CARD only', async () => {

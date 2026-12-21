@@ -15,6 +15,7 @@ function buildOrderWithLines(
     status: OrderStatus;
     paymentRail: PaymentRail;
     fulfillmentType: FulfillmentType;
+    productImageUrl: string;
     fxRateVesPerUsd: unknown;
     totalVes: unknown;
   }> = {},
@@ -67,6 +68,7 @@ function buildOrderWithLines(
       {
         productId: 'product-1',
         productName: 'Charizard VMAX',
+        productImageUrl: overrides.productImageUrl ?? null,
         unitPriceUsd: { toString: () => '89.99' } as never,
         quantity: 2,
         lineTotalUsd: { toString: () => '179.98' } as never,
@@ -91,6 +93,15 @@ describe('OrderLookupService', () => {
   });
 
   describe('getDetail', () => {
+    it('returns the original product cover from the order line', async () => {
+      const productImageUrl = '/uploads/public/charizard.webp';
+      prisma.order.findUniqueOrThrow.mockResolvedValue(
+        buildOrderWithLines({ productImageUrl }),
+      );
+      const result = await service.getDetail('order-1');
+      expect(result.lines[0].productImageUrl).toBe(productImageUrl);
+    });
+
     it('maps the Order + lines into the lowercased, buyer-facing detail DTO', async () => {
       prisma.order.findUniqueOrThrow.mockResolvedValue(buildOrderWithLines());
 
@@ -138,6 +149,7 @@ describe('OrderLookupService', () => {
           {
             productId: 'product-1',
             productName: 'Charizard VMAX',
+            productImageUrl: null,
             unitPriceUsd: 89.99,
             quantity: 2,
             lineTotalUsd: 179.98,

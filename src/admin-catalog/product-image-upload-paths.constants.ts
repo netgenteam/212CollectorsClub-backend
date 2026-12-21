@@ -60,6 +60,7 @@ export const ALLOWED_PRODUCT_IMAGE_MIME_TYPES: Readonly<
   'image/jpeg': '.jpg',
   'image/png': '.png',
   'image/webp': '.webp',
+  'image/avif': '.avif',
 };
 
 /** 10 MiB per file — same criterion-call size Story 4.2 chose for its own

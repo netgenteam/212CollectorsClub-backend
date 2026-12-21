@@ -70,7 +70,7 @@ export class CartService {
     }
     return this.prisma.$transaction(async (tx) => {
       const product = await tx.product.findUnique({
-        where: { id: dto.productId },
+        where: { id: dto.productId, isActive: true },
         select: { id: true, stock: true, heldQty: true },
       });
       if (!product) {
@@ -333,6 +333,7 @@ export class CartService {
         FROM "Products"
         WHERE "Cart_Items".id = ${cartItem.id}::uuid
           AND "Cart_Items"."productId" = "Products".id
+          AND ("Products"."isActive" OR ${quantity} < "Cart_Items".quantity)
           AND "Products".stock - "Products"."heldQty" >= ${quantity}
       `);
 
@@ -349,9 +350,11 @@ export class CartService {
 
         const product = await tx.product.findUniqueOrThrow({
           where: { id: productId },
-          select: { stock: true, heldQty: true },
+          select: { stock: true, heldQty: true, isActive: true },
         });
-        const availableStock = Math.max(product.stock - product.heldQty, 0);
+        const availableStock = product.isActive
+          ? Math.max(product.stock - product.heldQty, 0)
+          : 0;
 
         throw new ApiException(
           HttpStatus.CONFLICT,
@@ -450,7 +453,7 @@ export class CartService {
       // Story 20.6: FIRST statement, before the advisory lock of the cart (order: Customers, then the rest).
       await lockLiveCustomer(tx, customerId, 'SHARE');
       const product = await tx.product.findUnique({
-        where: { id: dto.productId },
+        where: { id: dto.productId, isActive: true },
         select: { id: true },
       });
       if (!product) {
@@ -468,7 +471,7 @@ export class CartService {
           INSERT INTO "Cart_Items" ("id", "cartId", "productId", "quantity", "createdAt", "updatedAt")
           SELECT ${randomUUID()}::uuid, ${cartId}::uuid, p.id, ${q}::int, now(), now()
           FROM "Products" p
-          WHERE p.id = ${dto.productId}::uuid AND p.stock - p."heldQty" >= ${q}::int
+          WHERE p.id = ${dto.productId}::uuid AND p."isActive" AND p.stock - p."heldQty" >= ${q}::int
           ON CONFLICT ("cartId", "productId") DO UPDATE
             SET quantity = "Cart_Items".quantity + ${q}::int, "updatedAt" = now()
             WHERE (SELECT p2.stock - p2."heldQty" FROM "Products" p2 WHERE p2.id = ${dto.productId}::uuid)
@@ -478,7 +481,7 @@ export class CartService {
 
       if (affected === 0) {
         const fresh = await tx.product.findUnique({
-          where: { id: dto.productId },
+          where: { id: dto.productId, isActive: true },
           select: { stock: true, heldQty: true },
         });
         const availableStock = Math.max(

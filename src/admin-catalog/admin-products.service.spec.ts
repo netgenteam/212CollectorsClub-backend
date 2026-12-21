@@ -93,7 +93,7 @@ const CREATE_DTO: CreateProductDto = {
 
 /**
  * Story 8.2. Unit-level coverage of `AdminProductsService`'s Prisma-error-
- * translation and delete-vs-deactivate branches — same split
+ * translation and lifecycle transitions — same split
  * `AdminCategoriesService`/`AdminCategoriesService.spec.ts` already
  * established: this suite mocks PrismaService entirely (and `node:fs/
  * promises#unlink`, same technique `ProofOfPaymentService.spec.ts` uses)
@@ -106,12 +106,12 @@ describe('AdminProductsService', () => {
   let audit: ReturnType<typeof fakeAudit>;
   let downloader: { download: ReturnType<typeof vi.fn> };
   let prisma: {
+    orderLine: { findFirst: ReturnType<typeof vi.fn> };
     masterCard: { findUnique: ReturnType<typeof vi.fn> };
     product: {
       create: ReturnType<typeof vi.fn>;
       findMany: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
-      findUniqueOrThrow: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
       delete: ReturnType<typeof vi.fn>;
     };
@@ -141,16 +141,12 @@ describe('AdminProductsService', () => {
   beforeEach(() => {
     unlinkMock.mockClear();
     prisma = {
+      orderLine: { findFirst: vi.fn() },
       masterCard: { findUnique: vi.fn() },
       product: {
         create: vi.fn(),
         findMany: vi.fn(),
         findUnique: vi.fn(),
-        // Story 20.5: the `before` of a manual price/stock change (priceUsd 79.99, stock 25).
-        findUniqueOrThrow: vi.fn().mockResolvedValue({
-          priceUsd: new Prisma.Decimal('79.99'),
-          stock: 25,
-        }),
         update: vi.fn(),
         delete: vi.fn(),
       },
@@ -174,7 +170,11 @@ describe('AdminProductsService', () => {
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
         createMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
-      $queryRaw: vi.fn().mockResolvedValue([{ id: 'locked' }]),
+      $queryRaw: vi
+        .fn()
+        .mockResolvedValue([
+          buildProductRow({ priceUsd: new Prisma.Decimal('79.99') }),
+        ]),
       $transaction: vi.fn(async (cb: (tx: typeof prisma) => Promise<unknown>) =>
         cb(prisma),
       ),
@@ -496,6 +496,7 @@ describe('AdminProductsService', () => {
       expect(prisma.product.update).toHaveBeenCalledWith({
         where: { id: 'p1' },
         data: { autoSyncPrice: false },
+        select: expect.any(Object) as unknown,
       });
     });
   });
@@ -511,8 +512,14 @@ describe('AdminProductsService', () => {
       expect(result).toHaveLength(1);
       expect(result[0].isActive).toBe(false);
       expect(prisma.product.findMany).toHaveBeenCalledWith({
+        where: { archivedAt: null, deletedAt: null },
         include: {
           category: true,
+          boxOpenings: {
+            select: { packProductId: true, packsPerBox: true },
+            orderBy: { sequence: 'desc' },
+            take: 1,
+          },
           // Story 13.5: tags loaded by one batched relation query.
           taxonomyTags: expect.any(Object) as unknown,
           images: { orderBy: { sortOrder: 'asc' } },
@@ -552,9 +559,9 @@ describe('AdminProductsService', () => {
       prisma.product.findUnique.mockResolvedValue(buildProductRow());
     });
 
-    it('omitted marketReferences: no transaction, references untouched', async () => {
+    it('omitted marketReferences: row locked, references untouched', async () => {
       await service.update(buildProductRow().id, { name: 'X' });
-      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
       expect(refs.deleteMany).not.toHaveBeenCalled();
     });
 
@@ -597,14 +604,9 @@ describe('AdminProductsService', () => {
         ...buildProductRow(),
         priceUsd: new Prisma.Decimal('99.99'),
       });
-      prisma.product.findUnique
-        // the audited `before` (read under the row lock), then `findOne` after the update
-        .mockResolvedValueOnce({
-          priceUsd: new Prisma.Decimal('79.99'),
-          stock: 25,
-          isActive: true,
-        })
-        .mockResolvedValue(buildProductRow({ priceUsd: '99.99' }));
+      prisma.product.findUnique.mockResolvedValue(
+        buildProductRow({ priceUsd: '99.99' }),
+      );
 
       await service.update(buildProductRow().id, { priceUsd: 99.99 }, ADMIN);
 
@@ -629,14 +631,9 @@ describe('AdminProductsService', () => {
         ...buildProductRow(),
         isActive: false,
       });
-      prisma.product.findUnique
-        // the audited `before` (under the row lock), then `findOne` after the update
-        .mockResolvedValueOnce({
-          priceUsd: new Prisma.Decimal('79.99'),
-          stock: 25,
-          isActive: true,
-        })
-        .mockResolvedValue(buildProductRow({ isActive: false }));
+      prisma.product.findUnique.mockResolvedValue(
+        buildProductRow({ isActive: false }),
+      );
 
       const result = await service.update(
         buildProductRow().id,
@@ -754,64 +751,87 @@ describe('AdminProductsService', () => {
     });
   });
 
-  describe('remove — delete-vs-deactivate policy', () => {
-    it('throws NotFoundException when no Product matches the id, never attempting the delete', async () => {
-      prisma.product.findUnique.mockResolvedValue(null);
+  describe('product lifecycle', () => {
+    const id = buildProductRow().id;
+    const product = {
+      ...buildProductRow(),
+      archivedAt: null,
+      deletedAt: null,
+      masterCardId: null,
+    };
 
-      await expect(
-        service.remove('00000000-0000-0000-0000-000000000000'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-      expect(prisma.product.delete).not.toHaveBeenCalled();
-    });
-
-    it('a Product with no historical references: real DELETE succeeds, its image file(s) are best-effort unlinked, hardDeleted: true', async () => {
-      prisma.product.findUnique.mockResolvedValue({
-        id: buildProductRow().id,
-        images: [{ url: '/uploads/public/products/generated-uuid-1.png' }],
-      });
-      prisma.product.delete.mockResolvedValue(buildProductRow());
-
-      const result = await service.remove(buildProductRow().id);
-
-      expect(result).toEqual({ id: buildProductRow().id, hardDeleted: true });
-      expect(prisma.product.update).not.toHaveBeenCalled();
-      expect(unlinkMock).toHaveBeenCalledTimes(1);
-    });
-
-    it('a Product referenced by >=1 historical OrderLine/CartItem/StockHold (P2003): falls back to isActive=false, hardDeleted: false, never unlinks any file', async () => {
-      prisma.product.findUnique.mockResolvedValue({
-        id: buildProductRow().id,
-        images: [{ url: '/uploads/public/products/generated-uuid-1.png' }],
-      });
-      prisma.product.delete.mockRejectedValue(knownRequestError('P2003'));
-      prisma.product.update.mockResolvedValue(
-        buildProductRow({ isActive: false }),
-      );
-
-      const result = await service.remove(buildProductRow().id);
-
-      expect(result).toEqual({
-        id: buildProductRow().id,
-        hardDeleted: false,
-      });
-      expect(prisma.product.update).toHaveBeenCalledWith({
-        where: { id: buildProductRow().id },
-        data: { isActive: false },
-      });
-      expect(unlinkMock).not.toHaveBeenCalled();
-    });
-
-    it('throws NotFoundException on P2025 racing the delete itself', async () => {
-      prisma.product.findUnique.mockResolvedValue({
-        id: buildProductRow().id,
-        images: [],
-      });
-      prisma.product.delete.mockRejectedValue(knownRequestError('P2025'));
-
-      await expect(service.remove(buildProductRow().id)).rejects.toBeInstanceOf(
+    it('returns 404 for a missing product', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+      await expect(service.remove(id)).rejects.toBeInstanceOf(
         NotFoundException,
       );
     });
+
+    it('moves the product to trash and preserves all files and historical references', async () => {
+      prisma.$queryRaw.mockResolvedValue([product]);
+      await expect(service.remove(id, ADMIN)).resolves.toEqual({
+        id,
+        hardDeleted: false,
+        trashed: true,
+      });
+      expect(prisma.product.update).toHaveBeenCalledWith({
+        where: { id },
+        data: {
+          isActive: false,
+          archivedAt: null,
+          deletedAt: expect.any(Date) as unknown,
+        },
+      });
+      expect(prisma.product.delete).not.toHaveBeenCalled();
+      expect(unlinkMock).not.toHaveBeenCalled();
+      expect(audit.events[0]).toMatchObject({
+        action: 'PRODUCT_DELETED',
+        actorId: ADMIN.id,
+      });
+    });
+
+    it('never restarts the window or archives expired trash', async () => {
+      prisma.$queryRaw.mockResolvedValue([
+        { ...product, deletedAt: new Date(Date.now() - 30 * 86400000) },
+      ]);
+      await service.remove(id);
+      await expect(
+        service.changeLifecycle(id, 'PRODUCT_RESTORED'),
+      ).rejects.toMatchObject({ status: 410 });
+      await expect(
+        service.changeLifecycle(id, 'PRODUCT_ARCHIVED'),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(prisma.product.update).not.toHaveBeenCalled();
+      expect(audit.events).toHaveLength(0);
+    });
+
+    it.each(['deletedAt', 'archivedAt'])(
+      'blocks changes until explicit restoration of %s',
+      async (key) => {
+        prisma.$queryRaw.mockResolvedValue([
+          { ...product, isActive: false, [key]: new Date() },
+        ]);
+        await expect(
+          service.update(id, { isActive: true }),
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(
+          service.adjustStock(id, { stock: 10 }),
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(service.removeImage(id, 'img')).rejects.toMatchObject({
+          status: 409,
+        });
+        expect(prisma.product.update).not.toHaveBeenCalled();
+        await service.changeLifecycle(id, 'PRODUCT_RESTORED', ADMIN);
+        expect(prisma.product.update).toHaveBeenCalledWith({
+          where: { id },
+          data: { isActive: false, archivedAt: null, deletedAt: null },
+        });
+        expect(audit.events[0]).toMatchObject({
+          action: 'PRODUCT_RESTORED',
+          actorId: ADMIN.id,
+        });
+      },
+    );
   });
 
   describe('addImages', () => {
@@ -829,7 +849,7 @@ describe('AdminProductsService', () => {
 
     it('a missing Product: 404, and the already-uploaded file(s) are cleaned up', async () => {
       const file = buildFile();
-      prisma.product.findUnique.mockResolvedValue(null);
+      prisma.$queryRaw.mockResolvedValue([]);
 
       await expect(
         service.addImages('00000000-0000-0000-0000-000000000000', [file]),
@@ -839,9 +859,7 @@ describe('AdminProductsService', () => {
 
     it('appends new ProductImage rows, continuing sortOrder after existing images', async () => {
       const file = buildFile({ filename: 'generated-uuid-2.png' });
-      prisma.product.findUnique
-        .mockResolvedValueOnce({ id: buildProductRow().id })
-        .mockResolvedValueOnce(buildProductRow());
+      prisma.product.findUnique.mockResolvedValueOnce(buildProductRow());
       prisma.productImage.aggregate.mockResolvedValue({
         _max: { sortOrder: 2 },
       });
@@ -863,9 +881,7 @@ describe('AdminProductsService', () => {
 
     it('starts sortOrder at 0 when the Product has no existing images', async () => {
       const file = buildFile();
-      prisma.product.findUnique
-        .mockResolvedValueOnce({ id: buildProductRow().id })
-        .mockResolvedValueOnce(buildProductRow());
+      prisma.product.findUnique.mockResolvedValueOnce(buildProductRow());
       prisma.productImage.aggregate.mockResolvedValue({
         _max: { sortOrder: null },
       });
@@ -901,6 +917,21 @@ describe('AdminProductsService', () => {
       expect(String(unlinkMock.mock.calls[0][0])).toMatch(
         /uploads\/public\/products\/abc\.png$/,
       );
+    });
+
+    it('preserves a cover referenced by a historical order', async () => {
+      prisma.productImage.findFirst.mockResolvedValue({
+        id: IMAGE_ID,
+        url: IMAGE_URL,
+      });
+      prisma.productImage.count.mockResolvedValue(2);
+      prisma.orderLine.findFirst.mockResolvedValue({ id: 'line' });
+      await service.removeImage(PRODUCT_ID, IMAGE_ID);
+      expect(prisma.orderLine.findFirst).toHaveBeenCalledWith({
+        where: { productImageUrl: IMAGE_URL },
+        select: { id: true },
+      });
+      expect(unlinkMock).not.toHaveBeenCalled();
     });
 
     it('the last image: 400 PRODUCT_IMAGE_REQUIRED, nothing deleted or unlinked', async () => {
@@ -1094,6 +1125,60 @@ describe('AdminProductsService', () => {
       );
     });
 
+    it('a specific active format replaces the fallback BOOSTER_BOX tag', async () => {
+      prisma.product.create.mockResolvedValue(buildProductRow());
+      prisma.product.findUnique.mockResolvedValue(buildProductRow());
+      prisma.category.findMany.mockResolvedValue([
+        POKE,
+        BOX,
+        {
+          ...CUSTOM,
+          isActive: true,
+          dimension: 'CUSTOM',
+          parent: { slug: 'formato-sellado', isActive: true },
+        },
+      ]);
+      await service.create(
+        { ...CREATE_DTO, productType: 'BOOSTER_BOX', categoryIds: [CUSTOM.id] },
+        [buildFile()],
+      );
+      expect(prisma.productCategory.createMany).toHaveBeenCalledWith({
+        data: [
+          { productId: buildProductRow().id, categoryId: CUSTOM.id },
+          { productId: buildProductRow().id, categoryId: POKE.id },
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('recomputes derived tags when only the primary category changes to a specific format', async () => {
+      const product = buildProductRow();
+      prisma.product.update.mockResolvedValue({
+        ...product,
+        productType: 'BOOSTER_BOX',
+        categoryId: CUSTOM.id,
+        taxonomyTags: [{ categoryId: BOX.id }],
+      });
+      prisma.product.findUnique.mockResolvedValue(product);
+      prisma.category.findMany.mockResolvedValue([
+        POKE,
+        BOX,
+        {
+          ...CUSTOM,
+          isActive: true,
+          dimension: null,
+          parent: { slug: 'formato-sellado', isActive: true },
+        },
+      ]);
+
+      await service.update(product.id, { categoryId: CUSTOM.id });
+
+      expect(prisma.productCategory.createMany).toHaveBeenCalledWith({
+        data: [{ productId: product.id, categoryId: POKE.id }],
+        skipDuplicates: true,
+      });
+    });
+
     it('unknown id -> 400 CATEGORY_NOT_FOUND and the files are cleaned up', async () => {
       prisma.product.create.mockResolvedValue(buildProductRow());
       prisma.category.findMany.mockResolvedValue([POKE]);
@@ -1117,7 +1202,7 @@ describe('AdminProductsService', () => {
       await service.update(buildProductRow().id, { name: 'x' });
 
       expect(prisma.productCategory.deleteMany).not.toHaveBeenCalled();
-      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
     });
 
     it('PATCH categoryIds: [] replaces all non-derived tags', async () => {

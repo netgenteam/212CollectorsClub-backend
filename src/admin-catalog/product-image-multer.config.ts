@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
-import { HttpStatus } from '@nestjs/common';
+import { mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  type CallHandler,
+  type ExecutionContext,
+  HttpStatus,
+  type NestInterceptor,
+} from '@nestjs/common';
+import { catchError } from 'rxjs';
+import { ImageInspectError, inspectImage } from '../common/image-store.js';
 import { diskStorage } from 'multer';
 import { ApiException } from '../common/api-exception.js';
 import {
@@ -18,30 +26,23 @@ type MulterFileFilterCallback = (
   acceptFile: boolean,
 ) => void;
 
-/**
- * Story 8.2 (AD-12): multer options for a Product-images multipart upload —
- * used by BOTH `FilesInterceptor('images', ..., ...)` call sites on
- * `AdminProductsController` (`POST /admin/products` at creation time, and
- * `POST /admin/products/:id/images` to add more later). Deliberately the
- * SAME options object shape both places — the storage/filename/fileFilter/
- * limits rules for "a Product image file" don't differ by which route
- * accepted it.
- *
- * Mirrors `createProofOfPaymentMulterOptions` (Story 4.2) closely — same
- * "never trust the client's filename" defense (`file.originalname` is never
- * read, not even to sanitize it; the server-chosen `randomUUID()` name is
- * the only thing ever written to disk) — but targets `PRODUCT_IMAGES_DIR`
- * (under the PUBLIC `uploads/public/` root, AD-12) instead of Story 4.2's
- * private root, and only accepts image MIME types (no PDF).
- */
+// Multer runs before Nest validates the DTO and URL parameters. Keep the
+// untrusted files outside the static mount until those checks also pass.
+const STAGING_DIR = join(
+  process.cwd(),
+  'uploads',
+  'private',
+  'product-staging',
+);
+
 export function createProductImageMulterOptions() {
   return {
     storage: diskStorage({
       destination: (_req, _file, callback) => {
-        mkdir(PRODUCT_IMAGES_DIR, { recursive: true })
-          .then(() => callback(null, PRODUCT_IMAGES_DIR))
+        mkdir(STAGING_DIR, { recursive: true })
+          .then(() => callback(null, STAGING_DIR))
           .catch((error: unknown) => {
-            callback(error as Error, PRODUCT_IMAGES_DIR);
+            callback(error as Error, STAGING_DIR);
           });
       },
       filename: (_req, file, callback) => {
@@ -78,4 +79,67 @@ export function createProductImageMulterOptions() {
       callback(null, true);
     },
   };
+}
+
+// Multer cleans up its own multipart errors. Validation failures in Nest
+// occur later, before the service can take ownership of the uploaded files.
+export class StagedProductImagesInterceptor implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler) {
+    const { files = [] } = context
+      .switchToHttp()
+      .getRequest<{ files?: Express.Multer.File[] }>();
+    const stagedPaths = files.map((file) => file.path);
+    return next.handle().pipe(
+      catchError(async (error: unknown) => {
+        await Promise.all(
+          stagedPaths.map((path) => unlink(path).catch(() => undefined)),
+        );
+        throw error;
+      }),
+    );
+  }
+}
+
+export function validateProductImage(bytes: Buffer, contentType: string): void {
+  try {
+    const image = inspectImage(bytes, { minWidth: 1, maxSide: 8192 });
+    if (image.mime === contentType) return;
+  } catch (error) {
+    if (!(error instanceof ImageInspectError)) throw error;
+    if (error.reason === 'DIMENSIONS') {
+      throw new ApiException(
+        HttpStatus.BAD_REQUEST,
+        'PRODUCT_IMAGE_DIMENSIONS',
+        error.message,
+      );
+    }
+  }
+  throw new ApiException(
+    HttpStatus.BAD_REQUEST,
+    'UNSUPPORTED_FILE_TYPE',
+    'Upload a JPEG, PNG, WebP or AVIF image matching its declared MIME type.',
+  );
+}
+
+export async function publishProductImages(files: Express.Multer.File[]) {
+  // Check a single file at a time to keep memory bounded even with ten photos.
+  for (const file of files) {
+    validateProductImage(await readFile(file.path), file.mimetype);
+  }
+  if (!files.length) return files;
+  await mkdir(PRODUCT_IMAGES_DIR, { recursive: true });
+  const published: Express.Multer.File[] = [];
+  try {
+    for (const file of files) {
+      const path = join(PRODUCT_IMAGES_DIR, file.filename);
+      await rename(file.path, path);
+      published.push({ ...file, path, destination: PRODUCT_IMAGES_DIR });
+    }
+    return published;
+  } catch (error) {
+    await Promise.all(
+      published.map((file) => unlink(file.path).catch(() => undefined)),
+    );
+    throw error;
+  }
 }

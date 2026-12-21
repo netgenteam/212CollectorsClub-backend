@@ -565,7 +565,6 @@ export class CheckoutService implements OnModuleInit {
               termsAcceptedAt: Object.keys(accepted.versions).length
                 ? accepted.now
                 : null,
-              lines: { createMany: { data: lineCreates } },
             },
           });
 
@@ -602,16 +601,23 @@ export class CheckoutService implements OnModuleInit {
                 UPDATE "Products"
                 SET "heldQty" = "heldQty" + ${item.quantity}
                 WHERE id = ${item.productId}::uuid
-                  AND stock - "heldQty" >= ${item.quantity}
+                  AND "isActive" AND stock - "heldQty" >= ${item.quantity}
               `,
               );
 
               if (affected === 0) {
                 const product = await tx.product.findUniqueOrThrow({
                   where: { id: item.productId },
-                  select: { name: true, stock: true, heldQty: true },
+                  select: {
+                    name: true,
+                    stock: true,
+                    heldQty: true,
+                    isActive: true,
+                  },
                 });
-                const available = Math.max(product.stock - product.heldQty, 0);
+                const available = product.isActive
+                  ? Math.max(product.stock - product.heldQty, 0)
+                  : 0;
                 throw insufficientStockException([
                   {
                     productId: item.productId,
@@ -635,6 +641,32 @@ export class CheckoutService implements OnModuleInit {
               });
             }
           }
+
+          // AD-119: the guarded UPDATEs hold the same product locks as
+          // removeImage/reorderImages. Read the covers only now, so removal
+          // either precedes this read or sees the committed order snapshot.
+          const covers = await tx.productImage.findMany({
+            where: {
+              productId: { in: lineCreates.map((line) => line.productId) },
+            },
+            orderBy: [
+              { productId: 'asc' },
+              { sortOrder: 'asc' },
+              { createdAt: 'asc' },
+              { id: 'asc' },
+            ],
+            distinct: ['productId'],
+            select: { productId: true, url: true },
+          });
+          const coverByProduct = new Map(
+            covers.map((image) => [image.productId, image.url]),
+          );
+          const lines = lineCreates.map((line) => ({
+            ...line,
+            orderId: order.id,
+            productImageUrl: coverByProduct.get(line.productId) ?? null,
+          }));
+          await tx.orderLine.createMany({ data: lines });
 
           // --- AD-7: []->pending_verification (pago_movil) or
           // []->payment_processing (stripe), actorType=system.
@@ -670,7 +702,7 @@ export class CheckoutService implements OnModuleInit {
             status: initialStatus,
             paymentRail: order.paymentRail,
             totalUsd,
-            lines: lineCreates,
+            lines,
             fxRateVesPerUsd: fxRate?.vesPerUsd ?? null,
             fxRateSource: fxRate?.source ?? null,
             totalVes,
@@ -840,6 +872,7 @@ export class CheckoutService implements OnModuleInit {
       (line) => ({
         productId: line.productId,
         productName: line.productName,
+        productImageUrl: line.productImageUrl ?? null,
         unitPriceUsd: Number(line.unitPriceUsd),
         quantity: line.quantity,
         lineTotalUsd: Number(line.lineTotalUsd),

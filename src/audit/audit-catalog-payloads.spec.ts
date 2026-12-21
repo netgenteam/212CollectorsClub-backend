@@ -70,6 +70,14 @@ const SAMPLES: Record<AuditAction, AuditPayload[]> = {
       via: 'MANUAL',
     },
   ],
+  PRODUCT_ARCHIVED: [
+    {
+      isActive: false,
+      archivedAt: '2026-12-21T10:20:00.000Z',
+      deletedAt: null,
+    },
+  ],
+  PRODUCT_RESTORED: [{ isActive: false, archivedAt: null, deletedAt: null }],
   PRODUCT_DELETED: [
     { priceUsd: '12.50', stock: 0, isActive: false, fromMasterCard: true },
   ],

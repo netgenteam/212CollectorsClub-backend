@@ -1,8 +1,9 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ProductTagDto } from './product-tag.dto.js';
 import { MarketReferenceDto } from './market-reference.dto.js';
 import { GradingCompany } from '../grading-company.js';
 import {
+  CategoryDimension,
   Franchise,
   ProductLanguage,
   ProductType,
@@ -55,6 +56,14 @@ export class ProductDetailCategoryDto {
 
   @ApiProperty({ example: 'cartas-sueltas' })
   slug: string;
+
+  @ApiPropertyOptional({
+    enum: CategoryDimension,
+    enumName: 'CategoryDimension',
+    nullable: true,
+    description: 'Effective dimension inherited from the active taxonomy root.',
+  })
+  dimension?: CategoryDimension | null;
 }
 
 /** Story 11.1 (FR-35): grading slab info, nested only in the DTO mapper. */

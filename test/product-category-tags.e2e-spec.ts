@@ -221,6 +221,7 @@ describe('Product category tags (e2e, Story 13.5)', () => {
       'franchise-dragon-ball-super',
       'franchise-topps',
       'franchise-naruto',
+      'franchise-riftbound',
     ]);
     expect(s.map((r) => r.slug)).toEqual([
       'format-booster-pack',
@@ -228,9 +229,135 @@ describe('Product category tags (e2e, Story 13.5)', () => {
       'format-starter-deck',
       'format-collector-tin',
       'format-accessory',
+      'format-elite-trainer-box',
+      'format-booster-bundle',
+      'format-special-collection',
+      'format-loose-pack',
     ]);
     expect(rows.every((r) => r.isActive && r.name.length > 0)).toBe(true);
     expect(f[0].name).toBe('Pokémon');
+  });
+
+  it('24.2: exposes active custom tags, search aliases and grading on the list', async () => {
+    const tag = (slug: string) =>
+      prisma.category.findUniqueOrThrow({ where: { slug } });
+    const game = await tag('franchise-riftbound');
+    const format = await tag('format-elite-trainer-box');
+    const item = await create({
+      name: 'Radiance',
+      franchise: 'OTHER',
+      categoryIds: JSON.stringify([game.id, format.id]),
+      isPreorder: 'true',
+    });
+    expect(slugs(item)).toEqual([format.slug, game.slug]);
+    const search = async (q: string) => {
+      const res = await request(app.getHttpServer())
+        .get('/api/v1/products')
+        .query({ search: q, categoryId: game.id, limit: 100 })
+        .expect(200);
+      return (res.body as { data: Item[] }).data;
+    };
+    const results = await search('radiance ETB');
+    const match = results.find((row) => row.id === item.id);
+    expect(match?.categories.map((tag) => tag.id).sort()).toEqual(
+      [game.id, format.id].sort(),
+    );
+    expect(match).toMatchObject({
+      category: { id: SEEDED_CATEGORY_ID },
+      grading: null,
+      isPreorder: true,
+    });
+    const parent = await tag('franquicia-tcg');
+    const custom = await mkCat({ name: 'Custom TCG' });
+    await prisma.category.update({
+      where: { id: custom.id },
+      data: { parentId: parent.id },
+    });
+    await patch(item.id, { categoryIds: [custom.id, format.id] }).expect(200);
+    const detail = await request(app.getHttpServer())
+      .get('/api/v1/products/' + item.id)
+      .expect(200);
+    expect(
+      (detail.body as Item).categories.find((tag) => tag.id === custom.id)
+        ?.dimension,
+    ).toBe('FRANCHISE');
+    const graded = await create({
+      name: 'Radiance BB',
+      productType: 'SINGLE_CARD',
+      franchise: 'OTHER',
+      categoryIds: JSON.stringify([game.id]),
+      gradingCompany: 'PSA',
+      gradeValue: '9',
+      certNumber: '12345678',
+    });
+    expect(
+      (await search('bb')).find((row) => row.id === graded.id),
+    ).toMatchObject({
+      grading: { company: 'PSA', grade: '9', certNumber: '12345678' },
+    });
+    for (const [alias, name] of [
+      ['upc', 'Ultra-Premium Collection'],
+      ['bb', 'Booster Bundle'],
+      ['bbox', 'Booster Box'],
+    ]) {
+      const product = await create({
+        name,
+        franchise: 'OTHER',
+        categoryIds: JSON.stringify([game.id]),
+      });
+      expect((await search(alias)).map((row) => row.id)).toContain(product.id);
+    }
+  });
+
+  it('24.2: a custom primary format overrides the automatic box tag in detail, search and counts', async () => {
+    const root = await prisma.category.findUniqueOrThrow({
+      where: { slug: 'formato-sellado' },
+    });
+    const generic = await prisma.category.findUniqueOrThrow({
+      where: { slug: 'format-booster-box' },
+    });
+    const etb = await mkCat({ name: 'Elite Trainer Box custom' });
+    await prisma.category.update({
+      where: { id: etb.id },
+      data: { parentId: root.id, dimension: null },
+    });
+    const item = await create({ name: 'Radiance Prime' });
+    expect(await tagSlugs(item.id)).toContain(generic.slug);
+    await patch(item.id, { categoryId: etb.id }).expect(200);
+    expect(await tagSlugs(item.id)).not.toContain(generic.slug);
+
+    // Simulate a row imported before the specific-format rule was introduced.
+    await prisma.productCategory.create({
+      data: { productId: item.id, categoryId: generic.id },
+    });
+    const http = request(app.getHttpServer());
+    const detail = await http.get('/api/v1/products/' + item.id).expect(200);
+    expect((detail.body as Item).category).toMatchObject({
+      id: etb.id,
+      dimension: 'SEALED_FORMAT',
+    });
+    expect(slugs(detail.body as Item)).not.toContain(generic.slug);
+    for (const [search, total] of [
+      ['etb', 1],
+      ['bbox', 0],
+    ] as const) {
+      const result = await http
+        .get('/api/v1/products')
+        .query({ search, categoryId: etb.id })
+        .expect(200);
+      expect((result.body as { meta: { total: number } }).meta.total).toBe(
+        total,
+      );
+    }
+    const facets = await http.get('/api/v1/catalog/facets').expect(200);
+    const formats = (
+      facets.body as { formats: { id: string; inStockCount: number }[] }
+    ).formats;
+    expect(formats.find((format) => format.id === etb.id)?.inStockCount).toBe(
+      1,
+    );
+    await patch(item.id, { categoryId: SEEDED_CATEGORY_ID }).expect(200);
+    expect(await tagSlugs(item.id)).toContain(generic.slug);
   });
 
   it('AC4/AC5: backfill links by enums; re-running the SQL is idempotent', async () => {
@@ -461,7 +588,7 @@ describe('Product category tags (e2e, Story 13.5)', () => {
     spy.mockRestore();
   });
 
-  it('AC13: _count.products counts both relations; tag-only delete is 409; product delete cascades', async () => {
+  it('AC13: count both relations, retain trashed tags and cascade on physical delete', async () => {
     const tag = await mkCat();
     const p1 = await create({ categoryIds: JSON.stringify([tag.id]) });
     const p2 = await create({ categoryIds: JSON.stringify([tag.id]) });
@@ -490,12 +617,19 @@ describe('Product category tags (e2e, Story 13.5)', () => {
     await auth(
       request(app.getHttpServer()).delete(`/api/v1/admin/products/${p1.id}`),
     ).expect(200);
-    expect(
-      await prisma.productCategory.count({ where: { productId: p1.id } }),
-    ).toBe(0);
     await auth(
       request(app.getHttpServer()).delete(`/api/v1/admin/products/${p2.id}`),
     ).expect(200);
+    expect(await tagSlugs(p1.id)).toEqual(slugs(p1));
+    expect(await tagSlugs(p2.id)).toEqual(slugs(p2));
+    await auth(
+      request(app.getHttpServer()).delete(`/api/v1/admin/categories/${tag.id}`),
+    ).expect(409);
+
+    // A physical removal in this test database still cascades the join rows.
+    await prisma.product.deleteMany({ where: { id: { in: [p1.id, p2.id] } } });
+    expect(await tagSlugs(p1.id)).toEqual([]);
+    expect(await tagSlugs(p2.id)).toEqual([]);
     await auth(
       request(app.getHttpServer()).delete(`/api/v1/admin/categories/${tag.id}`),
     ).expect(204);

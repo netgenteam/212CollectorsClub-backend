@@ -9,6 +9,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   Req,
   UploadedFiles,
   UseGuards,
@@ -21,6 +22,7 @@ import {
   ApiConsumes,
   ApiOperation,
   ApiParam,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -31,8 +33,13 @@ import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 import { ReorderProductImagesDto } from './dto/reorder-product-images.dto.js';
 import { AdjustProductStockDto } from './dto/adjust-product-stock.dto.js';
+import { OpenBoxDto } from './dto/open-box.dto.js';
 import { AdminProductResponseDto } from './dto/admin-product-response.dto.js';
-import { createProductImageMulterOptions } from './product-image-multer.config.js';
+import {
+  createProductImageMulterOptions,
+  publishProductImages,
+  StagedProductImagesInterceptor,
+} from './product-image-multer.config.js';
 import { MAX_PRODUCT_IMAGES_PER_REQUEST } from './product-image-upload-paths.constants.js';
 
 const PRODUCT_IMAGES_API_BODY_SCHEMA = {
@@ -41,7 +48,7 @@ const PRODUCT_IMAGES_API_BODY_SCHEMA = {
     images: {
       type: 'array',
       items: { type: 'string', format: 'binary' },
-      description: `1-${MAX_PRODUCT_IMAGES_PER_REQUEST} image files (jpeg/png/webp, max 10 MiB each).`,
+      description: `1-${MAX_PRODUCT_IMAGES_PER_REQUEST} image files (jpeg/png/webp/avif, up to 8192 px per side, max 10 MiB each).`,
     },
   },
 } as const;
@@ -57,9 +64,8 @@ const PRODUCT_IMAGES_API_BODY_SCHEMA = {
  * `POST /admin/products` and `POST /admin/products/:id/images` are the two
  * `multipart/form-data` routes here — `FilesInterceptor('images', ...)`
  * parses every file under the repeated `images` field using
- * `createProductImageMulterOptions()` (Story 8.2, mirrors Story 4.2's
- * multer pattern but writes under the PUBLIC `uploads/public/` root,
- * AD-12). `PATCH`/`GET`/`DELETE` stay plain JSON, same as
+ * `createProductImageMulterOptions()`. Validated photos are moved
+ * from private staging to the public product directory. `PATCH`/`GET`/`DELETE` stay plain JSON, same as
  * `AdminCategoriesController`.
  */
 @ApiTags('admin-catalog')
@@ -82,6 +88,7 @@ export class AdminProductsController {
       MAX_PRODUCT_IMAGES_PER_REQUEST,
       createProductImageMulterOptions(),
     ),
+    StagedProductImagesInterceptor,
   )
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -126,7 +133,7 @@ export class AdminProductsController {
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
     description:
-      'errorCode PRODUCT_IMAGE_REQUIRED (no image sent), CATEGORY_NOT_FOUND (categoryId does not exist), or a plain validation 400 (e.g. negative priceUsd/stock, unsupported image MIME type).',
+      'errorCode PRODUCT_IMAGE_REQUIRED (no image sent), CATEGORY_NOT_FOUND (categoryId does not exist), UNSUPPORTED_FILE_TYPE, PRODUCT_IMAGE_DIMENSIONS or a DTO validation error.',
   })
   @ApiResponse({
     status: HttpStatus.CONFLICT,
@@ -150,28 +157,31 @@ export class AdminProductsController {
     status: HttpStatus.UNAUTHORIZED,
     description: 'errorCode INVALID_ADMIN_TOKEN.',
   })
-  create(
+  async create(
     @Body() dto: CreateProductDto,
     @UploadedFiles() files: Express.Multer.File[] | undefined,
     @Req() request: RequestWithAdminUser,
   ): Promise<AdminProductResponseDto> {
-    return this.adminProductsService.create(dto, files ?? [], request.user);
+    const photos = dto.masterCardId
+      ? (files ?? [])
+      : await publishProductImages(files ?? []);
+    return this.adminProductsService.create(dto, photos, request.user);
   }
 
   @Get()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'List every Product (admin — active and deactivated)',
-    description:
-      'Unlike the public GET /api/v1/products, this list is never filtered by isActive.',
+    summary:
+      'List visible and hidden products, or select a separate archive or trash view.',
   })
+  @ApiQuery({ name: 'state', required: false, enum: ['archived', 'trash'] })
   @ApiResponse({
     status: HttpStatus.OK,
     type: AdminProductResponseDto,
     isArray: true,
   })
-  findAll(): Promise<AdminProductResponseDto[]> {
-    return this.adminProductsService.findAll();
+  findAll(@Query('state') state?: string): Promise<AdminProductResponseDto[]> {
+    return this.adminProductsService.findAll(state);
   }
 
   @Get(':id')
@@ -256,6 +266,65 @@ export class AdminProductsController {
     return this.adminProductsService.adjustStock(id, dto, request.user);
   }
 
+  @Post(':id/open-box')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Convert one unreserved booster box into loose packs.',
+  })
+  @ApiResponse({ status: 200, type: OpenBoxDto })
+  @ApiResponse({
+    status: 409,
+    description:
+      'Unavailable stock, incompatible products or conflicting request ID.',
+  })
+  openBox(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: OpenBoxDto,
+    @Req() request: RequestWithAdminUser,
+  ): Promise<OpenBoxDto> {
+    return this.adminProductsService.openBox(id, dto, request.user);
+  }
+
+  @Post(':id/archive')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Archive a product and hide it from the store.' })
+  @ApiResponse({
+    status: HttpStatus.CONFLICT,
+    description: 'Product already in trash.',
+  })
+  async archive(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: RequestWithAdminUser,
+  ) {
+    await this.adminProductsService.changeLifecycle(
+      id,
+      'PRODUCT_ARCHIVED',
+      request.user,
+    );
+    return { id };
+  }
+
+  @Post(':id/restore')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Restore an archived or recently deleted product as hidden.',
+  })
+  @ApiResponse({
+    status: HttpStatus.GONE,
+    description: 'The recovery window has expired.',
+  })
+  async restore(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: RequestWithAdminUser,
+  ) {
+    await this.adminProductsService.changeLifecycle(
+      id,
+      'PRODUCT_RESTORED',
+      request.user,
+    );
+    return { id };
+  }
+
   @Delete(':id')
   @ApiResponse({
     status: 503,
@@ -264,14 +333,13 @@ export class AdminProductsController {
   })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Delete (or, if referenced by history, deactivate) a Product',
-    description:
-      'Attempts a real delete first. If the Product still has >=1 historical OrderLine/CartItem/StockHold row referencing it, Postgres itself rejects the delete (FK) and this call automatically falls back to isActive=false instead — never corrupting/deleting those historical rows. The response\'s "hardDeleted" flag tells you which happened.',
+    summary:
+      'Move a product to trash for 30 days, retaining historical orders and images.',
   })
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiResponse({
     status: HttpStatus.OK,
-    description: '{ id, hardDeleted: boolean }',
+    description: '{ id, hardDeleted: false, trashed: true }',
   })
   @ApiResponse({
     status: HttpStatus.NOT_FOUND,
@@ -280,7 +348,7 @@ export class AdminProductsController {
   remove(
     @Param('id', ParseUUIDPipe) id: string,
     @Req() request: RequestWithAdminUser,
-  ): Promise<{ id: string; hardDeleted: boolean }> {
+  ): Promise<{ id: string; hardDeleted: boolean; trashed: boolean }> {
     return this.adminProductsService.remove(id, request.user);
   }
 
@@ -292,6 +360,7 @@ export class AdminProductsController {
       MAX_PRODUCT_IMAGES_PER_REQUEST,
       createProductImageMulterOptions(),
     ),
+    StagedProductImagesInterceptor,
   )
   @ApiConsumes('multipart/form-data')
   @ApiBody({ schema: PRODUCT_IMAGES_API_BODY_SCHEMA })
@@ -305,17 +374,20 @@ export class AdminProductsController {
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
     description:
-      'errorCode PRODUCT_IMAGE_REQUIRED, or a plain validation 400 (unsupported MIME type).',
+      'errorCode PRODUCT_IMAGE_REQUIRED, UNSUPPORTED_FILE_TYPE or PRODUCT_IMAGE_DIMENSIONS.',
   })
   @ApiResponse({
     status: HttpStatus.NOT_FOUND,
     description: 'No Product exists with the given id.',
   })
-  addImages(
+  async addImages(
     @Param('id', ParseUUIDPipe) id: string,
     @UploadedFiles() files: Express.Multer.File[] | undefined,
   ): Promise<AdminProductResponseDto> {
-    return this.adminProductsService.addImages(id, files ?? []);
+    return this.adminProductsService.addImages(
+      id,
+      await publishProductImages(files ?? []),
+    );
   }
 
   @Patch(':productId/images/order')
@@ -352,7 +424,7 @@ export class AdminProductsController {
   @ApiOperation({
     summary: 'Delete one image of a Product (FR-38)',
     description:
-      'Removes the ProductImage row and, after commit, its file under uploads/public/. A Product always keeps at least one image: deleting the last one is rejected. Concurrent deletes are serialized by a row lock on the parent Product (AD-30). If the file is already gone the call still succeeds.',
+      'Removes the ProductImage row and preserves its file when referenced by an order. Deleting the last image is rejected. Concurrent deletes are serialized by a row lock on the parent Product (AD-30). If the file is already gone the call still succeeds.',
   })
   @ApiParam({ name: 'productId', format: 'uuid' })
   @ApiParam({ name: 'imageId', format: 'uuid' })

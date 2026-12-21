@@ -345,6 +345,7 @@ export class TcgNightlySyncService implements OnModuleInit {
         FROM "Products" p
         JOIN "Master_Cards" m ON m.id = p."masterCardId"
         WHERE p."autoSyncPrice" AND NOT p."isManual"
+          AND p."archivedAt" IS NULL AND p."deletedAt" IS NULL
           AND m."marketPriceUsd" IS NOT NULL
           AND m."externalProvider" = ${this.client.provider}
           AND m."externalId" = ANY(${externalIds}::text[])
