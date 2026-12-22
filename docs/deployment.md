@@ -2964,3 +2964,26 @@ Primero vuelve a desplegar la versión anterior del backend (y del frontend) y *
 ### 25.9 Pruebas de este epic
 
 `test/epic-23-regression.e2e-spec.ts` (criterios de PRD §24.7 de punta a punta) y `test/api-payment-methods-doc.e2e-spec.ts` (ejecuta los ejemplos, rutas y errores de `docs/api-payment-methods.md` contra el sistema real y contra Swagger).
+
+## 26. Epic 24 · Catálogo e inventario
+
+### 26.1 Orden de despliegue
+
+Ejecuta la migración **antes de pasar tráfico a la nueva API** y publica después el frontend. En Dokploy usa el paso de migración descrito en §23.3, con la imagen nueva del backend y el rol propietario. Comprueba que `MIGRATE_DATABASE_URL` apunta a la misma base y esquema que la API. Conserva las credenciales del propietario fuera del proceso de la aplicación.
+
+1. Verifica el respaldo y ejecuta `pnpm exec prisma migrate status`. Si el despliegue anterior llegó hasta `20261203100000_add_card_payment_setting`, se esperan las tres migraciones siguientes. El comando puede salir con código 1 por migraciones pendientes. Si hay divergencias o migraciones fallidas, revisa el historial antes de continuar.
+
+   | Migración | Efecto |
+   | --- | --- |
+   | `20261221100000_product_lifecycle` | Añade `Products.archivedAt`, `Products.deletedAt` y `Order_Lines.productImageUrl`. Completa las fotos históricas disponibles. |
+   | `20261221110000_catalog_formats` | Incorpora categorías y ajusta etiquetas de formato derivadas. |
+   | `20261221120000_box_openings` | Crea `Box_Openings`, su secuencia e índices. |
+
+2. Ejecuta `pnpm prisma:deploy` una sola vez por despliegue. Comprueba con `pnpm exec prisma migrate status` que el esquema está actualizado. Evita `db push`, `migrate reset` y la carga de datos de prueba en producción.
+3. Verifica una ficha pública de producto activo, las categorías y los filtros de formato. Con sesión de administrador comprueba las vistas de inventario, archivados y papelera. Las tres solicitudes del navegador a `/api/admin/products` (sin parámetros, `?state=archived` y `?state=trash`) deben responder 200. En el backend la ruta equivalente es `/api/v1/admin/products`.
+
+### 26.2 Si el catálogo devuelve 500
+
+La lista pública puede responder 200 aunque la ficha de producto y el inventario administrativo fallen. La lista selecciona columnas explícitas y las otras dos consultas de Prisma leen los campos nuevos. Si falta `Products.archivedAt` (`P2022` o `42703`) o `Box_Openings` (`P2021` o `42P01`), comprueba el paso anterior. Si las migraciones ya figuran aplicadas, coteja la base y el esquema efectivos de los dos roles. Ante `42501`, revisa los permisos del rol de la aplicación en las tablas y la secuencia según §23. El diagnóstico de arranque solo comprueba lectura y escribe en el log.
+
+En el navegador, el 401 de `/api/auth/me` corresponde a la sesión de comprador. El panel comprueba su sesión en `/api/admin/auth/me` (en el backend, `/api/v1/admin/auth/me`). Una respuesta 200 de `/api/v1/health` en el backend indica que hay conexión con la base. El diagnóstico de arranque no comprueba los datos de `catalog_formats`, la escritura ni los permisos de la secuencia.

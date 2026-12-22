@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client.js';
+import { checkCatalogSchema } from './catalog-schema-check.js';
 import { checkDatabaseClock } from './db-clock-check.js';
 import { withUtcSession } from './db-session.js';
 
@@ -42,6 +43,8 @@ export class PrismaService
     await this.$connect();
     this.logger.log('Connected to PostgreSQL via Prisma');
     await checkDatabaseClock(this, this.logger);
+    // Even a schema lock during deployment must not hold up startup.
+    void checkCatalogSchema(this, this.logger);
   }
 
   /**
